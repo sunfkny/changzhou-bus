@@ -32,6 +32,7 @@ import {
 import { LineType } from "../types/bus";
 import type { StationInfo, BusInfo, LineStop } from "../types/bus";
 import { haversineDistance } from "../utils/haversine";
+import { vehicleAngle } from "../utils/vehicleDirection";
 import {
   estimateArrivalTime,
   scheduledDuration,
@@ -784,6 +785,7 @@ function updateBusMarkers() {
     icon.className += " rounded-full ring-4 ring-blue-600 bg-white";
     const marker = new window.AMap.Marker({
       position: [target.bus.LatLng.longitude, target.bus.LatLng.latitude],
+      angle: vehicleAngle(target.bus.LatLng, routePaths.value),
       content: icon,
       anchor: "center",
       zIndex: 350,
@@ -799,6 +801,7 @@ function updateBusMarkers() {
     if (!bus.LatLng || bus.BusId === target?.bus.BusId) return;
     const marker = new window.AMap.Marker({
       position: [bus.LatLng.longitude, bus.LatLng.latitude],
+      angle: vehicleAngle(bus.LatLng, routePaths.value),
       content: getBusMarkerContent(),
       anchor: "center",
       zIndex: 99,
