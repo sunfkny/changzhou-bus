@@ -10,23 +10,29 @@ import {
   useTemplateRef,
 } from "vue";
 import { useRouter, useRoute } from "vue-router";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
-  useQuery,
-  useQueryClient,
-  keepPreviousData,
-} from "@tanstack/vue-query";
-import { useGeolocation } from "@vueuse/core";
+  useGeolocation,
+  useDocumentVisibility,
+  useTimestamp,
+} from "@vueuse/core";
 import {
   getLineList,
+  getLineInfo,
+  matchesStop,
   getListByLine,
-  getBusList,
+  resolveRoute,
+  getDynamicVehicle,
+  gpsMaxAge,
   getLineGPSList,
   getDayPlanTime,
 } from "../api/bus";
 import { LineType } from "../types/bus";
-import type { StationInfo, BusInfo } from "../types/bus";
+import type { StationInfo, BusInfo, LineStop } from "../types/bus";
 import { haversineDistance } from "../utils/haversine";
-import { estimateArrivalTime } from "../utils/estimateArrivalTime";
+import {
+  estimateArrivalTime,
+} from "../utils/estimateArrivalTime";
 import { wgs84ToGcj02 } from "../utils/gcj02";
 import { useFavorites } from "../composables/useFavorites";
 import Drawer from "../components/ui/drawer/Drawer.vue";
@@ -59,7 +65,6 @@ const lineInfoQuery = useQuery({
       Line_Type: Number(props.lineType),
     }),
   enabled: computed(() => !!props.lineId && !!props.lineType),
-  placeholderData: keepPreviousData,
 });
 
 const stationsQuery = useQuery({
@@ -70,7 +75,6 @@ const stationsQuery = useQuery({
   ]),
   queryFn: () => getListByLine(Number(props.lineId), Number(props.lineType)),
   enabled: lineInfoQuery.isSuccess,
-  placeholderData: keepPreviousData,
 });
 
 const gpsQuery = useQuery({
@@ -83,6 +87,8 @@ const gpsQuery = useQuery({
   enabled: lineInfoQuery.isSuccess,
 });
 
+const showSchedule = ref(false);
+const now = useTimestamp({ interval: 1000 });
 const scheduleQuery = useQuery({
   queryKey: computed(() => [
     "schedule",
@@ -90,18 +96,99 @@ const scheduleQuery = useQuery({
     Number(props.lineType),
   ]),
   queryFn: () => getDayPlanTime(Number(props.lineId), Number(props.lineType)),
-  enabled: lineInfoQuery.isSuccess,
+  enabled: computed(() => showSchedule.value && lineInfoQuery.isSuccess.value),
 });
 
+const currentLine = computed(() => lineInfoQuery.data.value?.[0] ?? null);
+const stations = computed(() => stationsQuery.data.value ?? []);
+const visibility = useDocumentVisibility();
+const realtimeOptions = {
+  retry: false,
+  refetchOnWindowFocus: false,
+  refetchOnReconnect: false,
+};
+const routeQuery = useQuery({
+  ...realtimeOptions,
+  queryKey: computed(() => [
+    "stationRoute",
+    props.lineId,
+    props.lineType,
+    currentLine.value?.Line_Name,
+    currentLine.value?.Start_Station_Name,
+    currentLine.value?.End_Station_Name,
+  ]),
+  enabled: computed(() => !!currentLine.value && stationsQuery.isSuccess.value),
+  queryFn: ({ signal }) =>
+    resolveRoute(currentLine.value!, stations.value, signal),
+  staleTime: 30 * 60 * 1000,
+});
+const detailQuery = useQuery({
+  ...realtimeOptions,
+  queryKey: computed(() => [
+    "lineDetail",
+    routeQuery.data.value?.routeId,
+    routeQuery.data.value?.direction,
+  ]),
+  enabled: computed(
+    () => routeQuery.isSuccess.value && visibility.value === "visible",
+  ),
+  queryFn: ({ signal }) => getLineInfo(routeQuery.data.value!, signal),
+  refetchInterval: (q) => (q.state.error ? false : 30000),
+});
+const detail = computed(() =>
+  detailQuery.isError.value ? undefined : detailQuery.data.value,
+);
+const sections = computed(() => {
+  const result: Record<number, LineStop> = {};
+  const data = detail.value;
+  if (!data) return result;
+  let previous = false;
+  for (const station of stations.value) {
+    const stop = data.stations[station.Sort];
+    const valid =
+      !!stop &&
+      stop.seqNo === station.Sort &&
+      matchesStop(stop.stopName, station, stop);
+    if (valid && previous) result[station.Sort] = stop;
+    previous = valid;
+  }
+  return result;
+});
 const busQuery = useQuery({
+  ...realtimeOptions,
   queryKey: computed(() => [
     "buses",
     Number(props.lineId),
     Number(props.lineType),
+    routeQuery.data.value?.routeId,
+    routeQuery.data.value?.direction,
   ]),
-  queryFn: () => getBusList(Number(props.lineId), Number(props.lineType)),
-  enabled: lineInfoQuery.isSuccess,
-  refetchInterval: 5000,
+  enabled: computed(
+    () => routeQuery.isSuccess.value && visibility.value === "visible",
+  ),
+  queryFn: ({ signal }) =>
+    getDynamicVehicle(
+      routeQuery.data.value!,
+      stations.value,
+      signal,
+      detail.value,
+    ),
+  refetchInterval: (q) => (q.state.error ? false : 5000),
+});
+const realtimeError = computed(
+  () => routeQuery.error.value ?? busQuery.error.value,
+);
+
+const buses = computed<BusInfo[]>((previous) => {
+  const fresh = realtimeError.value
+    ? []
+    : (busQuery.data.value?.filter(
+        (b) => now.value - b.gpsTimestamp <= gpsMaxAge,
+      ) ?? []);
+  return previous?.length === fresh.length &&
+    fresh.every((bus, i) => bus === previous[i])
+    ? previous
+    : fresh;
 });
 
 // --- Map state ---
@@ -124,8 +211,39 @@ const hasLocated = ref(false);
 
 const selectedStation = ref<StationInfo | null>(null);
 const showStationList = ref(false);
-const showSchedule = ref(false);
-const selectedBusId = ref<string | null>(null);
+
+const stationFilter = ref("");
+const visibleStations = computed(() =>
+  stations.value.filter(
+    (s) =>
+      s.Station_Name.includes(stationFilter.value.trim()) ||
+      s.Sort.toString() === stationFilter.value.trim(),
+  ),
+);
+function trackingOrigin() {
+  return (
+    trackedBus.value?.origin ?? {
+      path: route.path,
+      query: {
+        ...route.query,
+        station: selectedStation.value?.Station_Id ?? route.query.station,
+      },
+    }
+  );
+}
+function trackBus(bus: BusInfo, origin = trackingOrigin()) {
+  trackedBus.value = {
+    bus,
+    origin,
+  };
+}
+function cancelTracking() {
+  const origin = trackedBus.value?.origin;
+  trackedBus.value = null;
+  if (origin && route.path !== origin.path) {
+    void router.replace(origin);
+  }
+}
 
 const { coords: geoCoords } = useGeolocation({ enableHighAccuracy: true });
 const userPosition = computed(() => {
@@ -140,47 +258,101 @@ const userPosition = computed(() => {
 
 // --- Computed ---
 
-const currentLine = computed(() => lineInfoQuery.data.value?.[0] ?? null);
-const stations = computed(() => stationsQuery.data.value ?? []);
-const buses = computed(() => busQuery.data.value ?? []);
 const gpsData = computed(() => gpsQuery.data.value ?? []);
-const schedule = computed(() => scheduleQuery.data.value ?? []);
-const selectedBusForInfo = computed(
-  () => buses.value.find((bus) => bus.BusId === selectedBusId.value) ?? null,
+const routePaths = computed(() =>
+  gpsData.value.map(({ gps }) =>
+    gps
+      .split(";")
+      .map((pair) => {
+        const [longitude, latitude] = pair.split(",").map(Number);
+        return { longitude, latitude };
+      })
+      .filter(
+        (p) => Number.isFinite(p.longitude) && Number.isFinite(p.latitude),
+      ),
+  ),
 );
-const selectedBusNextStationName = computed(() => {
-  if (!selectedBusForInfo.value) return "-";
 
-  return (
-    stations.value.find(
-      (station) =>
-        station.Sort === selectedBusForInfo.value!.Current_Station_Sort + 1,
-    )?.Station_Name || "-"
+const schedule = computed(() => scheduleQuery.data.value ?? []);
+const trackedBus = ref<{
+  origin: { path: string; query: typeof route.query };
+  bus: BusInfo;
+} | null>(null);
+watch(buses, (list) => {
+  const target = trackedBus.value;
+  if (!target) return;
+  const bus = list.find(
+    (b) => b.BusId === target.bus.BusId && b.plateNo === target.bus.plateNo,
   );
+  if (bus && bus.gpsTimestamp >= target.bus.gpsTimestamp) {
+    target.bus = bus;
+  }
 });
-const selectedBusRemainingStations = computed(() => {
-  if (!selectedBusForInfo.value || !selectedStation.value) return null;
+watchEffect(() => {
+  if (
+    trackedBus.value &&
+    now.value - trackedBus.value.bus.gpsTimestamp > gpsMaxAge
+  )
+    cancelTracking();
+});
+const selectedBusForInfo = computed(() => trackedBus.value?.bus ?? null);
 
-  return Math.max(
-    0,
-    selectedStation.value.Sort - selectedBusForInfo.value.Current_Station_Sort,
+const selectedBusNextStationName = computed(
+  () =>
+    stations.value.find((s) => s.Sort === selectedBusForInfo.value?.nextSort)
+      ?.Station_Name ?? "-",
+);
+function remainingStops(bus: BusInfo) {
+  const target = selectedStation.value?.Sort;
+  return target && bus.nextSort !== null && target >= bus.nextSort
+    ? target - bus.nextSort + 1
+    : null;
+}
+const selectedBusRemainingStations = computed(() =>
+  selectedBusForInfo.value ? remainingStops(selectedBusForInfo.value) : null,
+);
+function officialEta(bus: BusInfo) {
+  const segment = detail.value;
+  const sort = selectedStation.value?.Sort;
+  if (
+    !segment ||
+    !sort ||
+    sort !== segment.targetSeqNo ||
+    sections.value[sort]?.stationId !== segment.targetStationId ||
+    !bus.nextSort ||
+    bus.nextSort <= 1 ||
+    bus.nextSort >= sort
+  )
+    return null;
+  const entry = segment.stations[bus.nextSort]?.buses?.find(
+    (b) =>
+      b.busId === bus.BusId &&
+      b.direction === segment.direction &&
+      b.nextSngSeqNo === bus.nextSort &&
+      Date.parse(b.gpsTime?.replace(" ", "T") + "+08:00") === bus.gpsTimestamp,
   );
-});
+  const seconds = entry?.toEBoardEta;
+  return typeof seconds === "number" && Number.isFinite(seconds) && seconds >= 0
+    ? Math.ceil(seconds / 60)
+    : null;
+}
 const selectedBusArrivalTime = computed(() => {
   if (!selectedBusForInfo.value || !selectedStation.value) return null;
 
-  return estimateArrivalTime(
-    selectedBusForInfo.value,
-    stations.value,
-    selectedStation.value.Sort,
+  return (
+    officialEta(selectedBusForInfo.value) ??
+    estimateArrivalTime(
+      selectedBusForInfo.value,
+      stations.value,
+      selectedStation.value.Sort,
+      sections.value,
+    )
   );
 });
 const busDrawerOpen = computed({
   get: () => selectedBusForInfo.value !== null,
   set: (open: boolean) => {
-    if (!open) {
-      selectedBusId.value = null;
-    }
+    if (!open) cancelTracking();
   },
 });
 
@@ -193,22 +365,29 @@ const currentDirection = computed(() => {
 const selectedStationBuses = computed(() => {
   if (!selectedStation.value) return [];
 
-  const results: Array<{ bus: BusInfo; time: number }> = [];
+  const results: Array<{ bus: BusInfo; time: number; estimated: boolean }> = [];
 
   for (const bus of buses.value) {
-    if (!bus.LatLng) continue;
-    if (bus.Current_Station_Sort >= selectedStation.value.Sort) continue;
-    const time = estimateArrivalTime(
-      bus,
-      stations.value,
-      selectedStation.value.Sort,
-    );
-    if (time !== null && time < 60) {
-      results.push({ bus, time });
+    const official = officialEta(bus);
+    const time =
+      official ??
+      estimateArrivalTime(
+        bus,
+        stations.value,
+        selectedStation.value.Sort,
+        sections.value,
+      );
+    if (time !== null) {
+      results.push({
+        bus,
+        time,
+        estimated:
+          official === null && bus.nextSort !== selectedStation.value.Sort,
+      });
     }
   }
 
-  return results.sort((a, b) => a.time - b.time).slice(0, 5);
+  return results.sort((a, b) => a.time - b.time);
 });
 
 // --- Map helpers ---
@@ -229,47 +408,12 @@ function getStationMarkerContent(station: StationInfo) {
   };
 }
 
-function getBusMarkerIcon() {
-  return new window.AMap.Icon({
-    size: new window.AMap.Size(40, 20),
-    image: busIconUrl,
-    imageSize: new window.AMap.Size(40, 20),
-  });
-}
-
-function getBusMarkerAngle(stepGps: string | null) {
-  if (!stepGps) return 0;
-
-  const points = stepGps
-    .split(";")
-    .map((item) => item.split(",").map(Number))
-    .filter(
-      (item): item is [number, number] =>
-        item.length >= 2 &&
-        Number.isFinite(item[0]) &&
-        Number.isFinite(item[1]),
-    );
-
-  if (points.length < 2) return 0;
-
-  const [startLng, startLat] = points[0];
-  const [endLng, endLat] = points[points.length - 1];
-  let rotateAngle = Math.atan2(
-    Math.abs(startLng - endLng),
-    Math.abs(startLat - endLat),
-  );
-
-  if (endLng >= startLng) {
-    if (endLat < startLat) {
-      rotateAngle = Math.PI - rotateAngle;
-    }
-  } else if (endLat >= startLat) {
-    rotateAngle = 2 * Math.PI - rotateAngle;
-  } else {
-    rotateAngle = Math.PI + rotateAngle;
-  }
-
-  return (rotateAngle * 180) / Math.PI - 90;
+function getBusMarkerContent() {
+  const icon = document.createElement("img");
+  icon.src = busIconUrl;
+  icon.className = "block w-10 h-5";
+  icon.alt = "公交车";
+  return icon;
 }
 
 // --- Watchers ---
@@ -282,24 +426,35 @@ watch(selectedStation, () => {
   });
 });
 
-watchEffect(() => {
-  const s = stations.value;
-  const g = gpsData.value;
-  if (s.length > 0 && g.length > 0 && mapReady.value) {
-    drawMap(g);
-  }
+const trafficColors: Record<string, string> = {
+  正常: "#16a34a",
+  畅通: "#16a34a",
+  缓行: "#eab308",
+  拥堵: "#f97316",
+  严重拥堵: "#dc2626",
+};
+watch([stations, gpsData, mapReady], ([s, g, ready]) => {
+  if (ready && s.length && g.length) drawMap(g);
 });
-
-watchEffect(() => {
-  void buses.value;
-  if (mapReady.value) {
-    updateBusMarkers();
-  }
+watch([buses, mapReady, routePaths, () => trackedBus.value?.bus.LatLng], () => {
+  if (mapReady.value) updateBusMarkers();
+});
+watch([trackedBus, mapReady, hasDrawn], () => {
+  const target = trackedBus.value;
+  if (!mapReady.value || !map || !target) return;
+  map.setZoomAndCenter(
+    16,
+    [target.bus.LatLng.longitude, target.bus.LatLng.latitude],
+    true,
+  );
 });
 
 let autoSelected = false;
 watch([() => props.lineId, () => props.lineType], () => {
   autoSelected = false;
+  trackedBus.value = null;
+  hasDrawn.value = false;
+  selectedStation.value = null;
 });
 watchEffect(() => {
   const s = stations.value;
@@ -401,22 +556,19 @@ function drawMap(gpsList: { Type: number; gps: string }[]) {
   const m = map;
 
   markers.forEach((mk) => m.remove(mk));
-  busMarkers.forEach((mk) => m.remove(mk));
+
   polylines.forEach((p) => m.remove(p));
   markers = [];
-  busMarkers = [];
+
   polylines = [];
   stationMarkerRefs = [];
 
-  gpsList.forEach((route) => {
-    const path = route.gps
-      .split(";")
-      .map((p) => {
-        const [lng, lat] = p.split(",").map(Number);
-        return new window.AMap.LngLat(lng, lat);
-      })
-      .filter((p) => !isNaN(p.lng) && !isNaN(p.lat));
+  gpsList.forEach((route, index) => {
+    const path = routePaths.value[index].map(
+      (p) => new window.AMap.LngLat(p.longitude, p.latitude),
+    );
 
+    if (path.length < 2) return;
     const polyline = new window.AMap.Polyline({
       path,
       strokeColor: route.Type === 1 ? "#FF8853" : "#3B82F6",
@@ -446,11 +598,9 @@ function drawMap(gpsList: { Type: number; gps: string }[]) {
   });
 
   if (!hasDrawn.value) {
-    m.setFitView(undefined, true, [20, 20, 40, 20]);
+    m.setFitView([...markers, ...polylines], true, [20, 20, 40, 20]);
     hasDrawn.value = true;
   }
-
-  updateBusMarkers();
 }
 
 function updateBusMarkers() {
@@ -459,13 +609,28 @@ function updateBusMarkers() {
   busMarkers.forEach((mk) => m.remove(mk));
   busMarkers = [];
 
+  const target = trackedBus.value;
+  if (target) {
+    const icon = getBusMarkerContent();
+    icon.className += " rounded-full ring-4 ring-blue-600 bg-white";
+    const marker = new window.AMap.Marker({
+      position: [target.bus.LatLng.longitude, target.bus.LatLng.latitude],
+      content: icon,
+      anchor: "center",
+      zIndex: 350,
+    });
+    marker.on("click", () => {
+      const bus = buses.value.find((b) => b.BusId === target.bus.BusId);
+      if (bus) trackBus(bus);
+    });
+    m.add(marker);
+    busMarkers.push(marker);
+  }
   buses.value.forEach((bus) => {
-    if (!bus.LatLng) return;
-    const icon = getBusMarkerIcon();
+    if (!bus.LatLng || bus.BusId === target?.bus.BusId) return;
     const marker = new window.AMap.Marker({
       position: [bus.LatLng.longitude, bus.LatLng.latitude],
-      icon,
-      angle: getBusMarkerAngle(bus.StepGps),
+      content: getBusMarkerContent(),
       anchor: "center",
       zIndex: 99,
       extData: bus.BusId,
@@ -473,7 +638,7 @@ function updateBusMarkers() {
     });
     marker.on("click", () => {
       m.setCenter([bus.LatLng!.longitude, bus.LatLng!.latitude]);
-      selectedBusId.value = bus.BusId;
+      trackBus(bus);
     });
     m.add(marker);
     busMarkers.push(marker);
@@ -526,6 +691,7 @@ function autoSelectNearestStation() {
 }
 
 function locateUser() {
+  cancelTracking();
   if (!map) return;
   const m = map;
   if (!hasLocated.value && userPosition.value) {
@@ -567,7 +733,7 @@ async function switchDirection() {
 </script>
 
 <template>
-  <div class="flex-1 flex flex-col">
+  <div class="min-w-0 flex-1 flex flex-col">
     <header class="bg-white shadow-sm z-40 flex-shrink-0">
       <div class="px-4 py-3 flex items-center gap-3">
         <button
@@ -589,15 +755,15 @@ async function switchDirection() {
           </svg>
         </button>
         <div class="flex-1 min-w-0">
-          <div class="font-medium text-gray-800">
+          <div class="h-6 truncate font-medium leading-6 text-gray-800">
             {{ currentLine?.Line_Name }}
           </div>
-          <div class="text-xs text-gray-500 truncate">
+          <div class="h-4 text-xs leading-4 text-gray-500 truncate">
             {{ currentDirection }}
           </div>
         </div>
         <button
-          v-show="currentLine"
+          v-show="currentLine && currentLine.Line_Type !== LineType.CIRCLE"
           class="p-2 active:bg-gray-100 rounded-full"
           @click="currentLine && toggleFavorite(currentLine)"
         >
@@ -629,6 +795,13 @@ async function switchDirection() {
     <!-- 地图 -->
     <div class="flex-1 min-h-0 relative">
       <div ref="mapRef" class="w-full h-full"></div>
+      <button
+        v-if="trackedBus"
+        class="absolute z-20 top-3 left-1/2 -translate-x-1/2 rounded-full bg-white px-4 py-2 shadow text-blue-700 text-sm whitespace-nowrap"
+        @click="cancelTracking"
+      >
+        取消车辆定位
+      </button>
 
       <!-- 定位按钮 -->
       <button
@@ -658,20 +831,44 @@ async function switchDirection() {
     </div>
 
     <Drawer v-model:open="busDrawerOpen" :modal="false">
-      <DrawerContent>
+      <DrawerContent class="overflow-y-auto">
         <DrawerHeader>
           <div class="flex items-center justify-between gap-3 px-4">
             <DrawerTitle>{{
-              selectedBusForInfo?.BusNo || "公交车信息"
+              selectedBusForInfo?.plateNo || "公交车信息"
             }}</DrawerTitle>
           </div>
         </DrawerHeader>
         <div v-if="selectedBusForInfo" class="px-4 pb-6">
-          <div class="grid grid-cols-3 gap-3 text-sm">
+          <div class="grid grid-cols-2 gap-3 text-sm">
             <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">车辆编号</div>
+              <div class="text-gray-500 text-xs mb-1">编号</div>
               <div class="font-medium text-gray-800">
-                {{ selectedBusForInfo.BusId || "-" }}
+                {{ selectedBusForInfo.BusNo || "-" }}
+              </div>
+            </div>
+            <div class="bg-gray-50 rounded-xl p-3">
+              <div class="text-gray-500 text-xs mb-1">GPS 时间（北京时间）</div>
+              <div>
+                {{
+                  new Date(selectedBusForInfo.gpsTimestamp).toLocaleTimeString(
+                    "zh-CN",
+                    {
+                      timeZone: "Asia/Shanghai",
+                      hour12: false,
+                    },
+                  )
+                }}
+              </div>
+            </div>
+            <div class="bg-gray-50 rounded-xl p-3">
+              <div class="text-gray-500 text-xs mb-1">距下一站</div>
+              <div>
+                {{
+                  selectedBusForInfo.nextDistance === null
+                    ? "-"
+                    : selectedBusForInfo.nextDistance + " 米"
+                }}
               </div>
             </div>
             <div class="bg-gray-50 rounded-xl p-3">
@@ -681,22 +878,13 @@ async function switchDirection() {
               </div>
             </div>
             <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">状态</div>
-              <div
-                class="font-medium"
-                :class="
-                  selectedBusForInfo.IsArrive === 1
-                    ? 'text-green-600'
-                    : 'text-orange-500'
-                "
-              >
-                {{ selectedBusForInfo.IsArrive === 1 ? "已到站" : "行驶中" }}
-              </div>
-            </div>
-            <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">速度</div>
-              <div class="font-medium text-gray-800">
-                {{ selectedBusForInfo.Speed ?? 0 }} km/h
+              <div class="text-gray-500 text-xs mb-1">下一站预计到达</div>
+              <div>
+                {{
+                  selectedBusForInfo.nextEta === null
+                    ? "-"
+                    : Math.ceil(selectedBusForInfo.nextEta / 60) + "分钟"
+                }}
               </div>
             </div>
             <div class="bg-gray-50 rounded-xl p-3">
@@ -710,7 +898,7 @@ async function switchDirection() {
               </div>
             </div>
             <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">预计时间</div>
+              <div class="text-gray-500 text-xs mb-1">到所选站（估算）</div>
               <div class="font-medium text-gray-800">
                 {{
                   selectedBusArrivalTime === null
@@ -739,39 +927,42 @@ async function switchDirection() {
 
         <div
           v-if="selectedStationBuses.length > 0"
-          class="grid grid-cols-3 gap-2"
+          :key="selectedStation.Station_Id"
+          class="grid grid-flow-col auto-cols-[calc((100%_-_1rem)/3)] gap-2 overflow-x-auto snap-x snap-mandatory overscroll-x-contain"
         >
           <div
-            v-for="item in selectedStationBuses.slice(0, 3)"
-            :key="`${item.bus.BusId}-${item.bus.Current_Station_Sort}`"
-            class="bg-gray-50 rounded-xl p-3 cursor-pointer active:bg-gray-100"
-            @click="selectedBusId = item.bus.BusId"
+            v-for="item in selectedStationBuses"
+            :key="item.bus.BusId"
+            class="snap-start min-w-0 bg-gray-50 rounded-xl px-2 py-3 cursor-pointer active:bg-gray-100"
+            @click="trackBus(item.bus)"
           >
             <div class="text-sm font-medium text-gray-800 truncate">
               {{ item.bus.BusNo || item.bus.BusId }}
             </div>
             <div class="text-xs text-gray-500 truncate">
-              {{ item.bus.BusId }}
+              {{ item.bus.plateNo || "暂无车牌" }}
             </div>
-            <div class="mt-2 flex items-center justify-between gap-2">
+            <div
+              class="mt-2 flex flex-wrap items-center justify-between gap-x-1"
+            >
               <div class="text-xs text-gray-500 whitespace-nowrap">
-                {{
-                  Math.max(
-                    0,
-                    selectedStation.Sort - item.bus.Current_Station_Sort,
-                  )
-                }}站
+                {{ remainingStops(item.bus) }}站
               </div>
               <div
                 class="text-base font-bold text-orange-500 whitespace-nowrap"
               >
-                {{ item.time }}分钟
+                {{ item.estimated ? "约" : "" }}{{ item.time }}分钟
               </div>
             </div>
           </div>
         </div>
         <div v-else class="text-center text-gray-400 py-3 text-sm">
-          暂无车辆
+          {{
+            realtimeError?.message ??
+            (routeQuery.isLoading.value || busQuery.isLoading.value
+              ? "正在查询实时车辆…"
+              : "暂无到站预测")
+          }}
         </div>
       </div>
 
@@ -779,7 +970,10 @@ async function switchDirection() {
       <div class="flex border-t border-gray-100">
         <button
           class="flex-1 py-3 flex items-center justify-center gap-1.5 text-sm text-gray-600 active:bg-gray-50"
-          @click="showStationList = true"
+          @click="
+            stationFilter = '';
+            showStationList = true;
+          "
         >
           <svg
             class="w-4 h-4"
@@ -821,16 +1015,30 @@ async function switchDirection() {
 
     <!-- 全部站点 Drawer -->
     <Drawer v-model:open="showStationList">
-      <DrawerContent>
+      <DrawerContent @close-auto-focus.prevent>
         <DrawerHeader>
           <DrawerTitle>全部站点</DrawerTitle>
+          <p class="text-xs text-gray-500">
+            共 {{ stations.length }} 站
+            <span v-if="detail && Number(detail.distance) > 0">
+              全程 {{ (Number(detail.distance) / 1000).toFixed(1) }} 公里
+            </span>
+          </p>
+          <input
+            v-model="stationFilter"
+            placeholder="输入站名或站序"
+            class="w-full rounded-xl bg-gray-100 px-4 py-3 text-sm outline-blue-500"
+          />
+          <p v-if="!visibleStations.length" class="text-gray-500 text-sm">
+            没有匹配的站点
+          </p>
         </DrawerHeader>
         <div
           ref="stationListEl"
           class="overflow-y-auto px-4 pb-6 max-h-[60dvh]"
         >
           <div
-            v-for="station in stations"
+            v-for="station in visibleStations"
             :key="station.Station_Id"
             :data-station-id="station.Station_Id"
             class="flex items-center gap-3 py-3 border-b border-gray-50"
@@ -856,19 +1064,50 @@ async function switchDirection() {
               <div class="text-sm text-gray-800 truncate">
                 {{ station.Station_Name }}
               </div>
-            </div>
-            <div class="flex items-center gap-1.5 flex-shrink-0">
               <div
-                v-for="bus in buses.filter(
-                  (b) => b.Current_Station_Sort === station.Sort,
-                )"
+                v-if="sections[station.Sort]"
+                class="text-xs text-gray-500 mt-1"
+              >
+                <span
+                  v-if="Number(sections[station.Sort].preStationDistance) > 0"
+                  >距上站
+                  {{
+                    Math.round(
+                      Number(sections[station.Sort].preStationDistance),
+                    )
+                  }}
+                  米
+                </span>
+                <span v-if="Number(sections[station.Sort].preStationEta) > 0"
+                  >约
+                  {{
+                    Math.ceil(Number(sections[station.Sort].preStationEta) / 60)
+                  }}
+                  分钟
+                </span>
+                <span
+                  :style="{
+                    color:
+                      trafficColors[sections[station.Sort].trafficSpeed ?? ''],
+                  }"
+                  >{{ sections[station.Sort].trafficSpeed }}</span
+                >
+              </div>
+            </div>
+            <div
+              class="flex flex-wrap justify-end max-w-[55%] items-center gap-1.5"
+            >
+              <div
+                v-for="bus in buses.filter((b) => b.nextSort === station.Sort)"
                 :key="bus.BusId"
                 class="flex flex-col items-center gap-1 cursor-pointer"
-                @click.stop="selectedBusId = bus.BusId"
+                @click.stop="
+                  showStationList = false;
+                  trackBus(bus);
+                "
               >
                 <div
-                  class="w-10 h-6 rounded-full flex items-center justify-center"
-                  :class="bus.IsArrive === 1 ? 'bg-green-100' : 'bg-orange-100'"
+                  class="bg-orange-100 w-10 h-6 rounded-full flex items-center justify-center"
                 >
                   <img
                     :src="busIconUrl"
@@ -876,36 +1115,14 @@ async function switchDirection() {
                     class="w-8 h-4 object-contain"
                   />
                 </div>
+                <span class="text-xs font-medium text-gray-800">{{
+                  bus.plateNo || bus.BusNo || "暂无车牌"
+                }}</span>
                 <div
-                  class="text-[10px] leading-none font-medium whitespace-nowrap"
-                  :class="
-                    bus.IsArrive === 1 ? 'text-green-600' : 'text-orange-500'
-                  "
+                  class="text-[10px] leading-none text-orange-600 whitespace-nowrap"
                 >
-                  {{ bus.IsArrive === 1 ? "到站" : "开往下站" }}
+                  开往本站
                 </div>
-              </div>
-              <div
-                v-if="
-                  buses.some(
-                    (b) =>
-                      b.Current_Station_Sort < station.Sort &&
-                      b.Current_Station_Sort >
-                        (stations.find((s) => s.Sort === station.Sort - 1)
-                          ?.Sort ?? 0),
-                  )
-                "
-                class="text-xs text-orange-500 font-medium"
-              >
-                {{
-                  buses.filter(
-                    (b) =>
-                      b.Current_Station_Sort < station.Sort &&
-                      b.Current_Station_Sort >
-                        (stations.find((s) => s.Sort === station.Sort - 1)
-                          ?.Sort ?? 0),
-                  ).length
-                }}辆途中
               </div>
             </div>
           </div>
@@ -956,7 +1173,7 @@ async function switchDirection() {
                 {{ item.Start_Station_Name }} → {{ item.End_Station_Name }}
               </div>
               <div class="text-xs text-gray-500 mt-0.5">
-                {{ item.driverName }} · {{ item.BusId }}
+                {{ item.driverName }} {{ item.BusId }}
               </div>
             </div>
           </div>

@@ -1,4 +1,4 @@
-import type { StationInfo, BusInfo } from "@/types/bus";
+import type { StationInfo, BusInfo, LineStop } from "@/types/bus";
 import { haversineDistance } from "./haversine";
 
 function getSegmentDistance(
@@ -31,43 +31,31 @@ export function estimateArrivalTime(
   bus: BusInfo,
   stationList: StationInfo[],
   targetSort: number,
+  sections?: Record<number, LineStop>,
 ): number | null {
-  if (!bus || !bus.LatLng) return null;
-
-  const orderedStations = [...stationList].sort((a, b) => a.Sort - b.Sort);
-  const currentIndex = orderedStations.findIndex(
-    (station) => station.Sort === bus.Current_Station_Sort,
-  );
-  const targetIndex = orderedStations.findIndex(
-    (station) => station.Sort === targetSort,
-  );
-
-  if (currentIndex === -1 || targetIndex === -1 || currentIndex > targetIndex) {
-    return null;
+  if (bus.nextSort === null || bus.nextEta === null) return null;
+  const ordered = [...stationList].sort((a, b) => a.Sort - b.Sort);
+  const next = ordered.findIndex((s) => s.Sort === bus.nextSort);
+  const target = ordered.findIndex((s) => s.Sort === targetSort);
+  if (next < 0 || target < next) return null;
+  // 始发站的到站时间不代表发车时间，无法据此预测后续站点。
+  if (next === 0 && target > next) return null;
+  let seconds = bus.nextEta;
+  for (let i = next + 1; i <= target; i++) {
+    const section = sections?.[ordered[i].Sort];
+    const eta = section?.preStationEta;
+    if (typeof eta === "number" && Number.isFinite(eta) && eta > 0) {
+      seconds += eta;
+    } else {
+      const distance = Number(section?.preStationDistance);
+      seconds +=
+        ((Number.isFinite(distance) && distance > 0
+          ? distance
+          : getSegmentDistance(ordered, i - 1, i)) *
+          60) /
+          500 +
+        30;
+    }
   }
-
-  let remainingDistance = 0;
-  let stopTime = 0;
-
-  for (let index = currentIndex + 1; index <= targetIndex; index += 1) {
-    remainingDistance += getSegmentDistance(orderedStations, index - 1, index);
-    stopTime += 0.5;
-  }
-
-  const currentStation = orderedStations[currentIndex];
-  if (bus.IsArrive === 1) {
-    stopTime += 0.5;
-  } else if (currentStation) {
-    const drivenDistance = haversineDistance(
-      currentStation.LatLng.longitude,
-      currentStation.LatLng.latitude,
-      bus.LatLng.longitude,
-      bus.LatLng.latitude,
-    );
-    remainingDistance = Math.max(0, remainingDistance - drivenDistance);
-  }
-
-  const driveTime = remainingDistance / 500;
-
-  return Math.ceil(driveTime + stopTime);
+  return Math.ceil(seconds / 60);
 }
