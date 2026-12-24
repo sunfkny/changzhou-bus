@@ -14,6 +14,7 @@ import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   useGeolocation,
   useDocumentVisibility,
+  useIntervalFn,
   useTimestamp,
 } from "@vueuse/core";
 import {
@@ -93,7 +94,9 @@ const gpsQuery = useQuery({
 });
 
 const showSchedule = ref(false);
-const now = useTimestamp({ interval: 1000 });
+const now = useTimestamp({
+  scheduler: (update) => useIntervalFn(update, 1000),
+});
 const shanghaiTime = new Intl.DateTimeFormat("sv-SE", {
   timeZone: "Asia/Shanghai",
   year: "numeric",
