@@ -146,6 +146,27 @@ function normalize(name: string) {
   return name.trim().replaceAll("（", "(").replaceAll("）", ")");
 }
 
+export async function getTimeList(line: LineInfo, signal: AbortSignal) {
+  const data = await stationRequest<{
+    timeList: string[];
+    routeOrgName?: string;
+  }>(
+    "getTimeList",
+    {
+      routeName: line.Line_Name,
+      origin: line.Start_Station_Name,
+      terminal: line.End_Station_Name,
+    },
+    signal,
+    "POST",
+  );
+  if (!Array.isArray(data.timeList)) throw new Error("全天时刻表格式异常");
+  const times = data.timeList
+    .filter((time) => /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time))
+    .sort();
+  return { times, operator: data.routeOrgName };
+}
+
 export async function getStationLines(
   station: Pick<StationInfo, "stationCode" | "Station_Name">,
   signal: AbortSignal,
@@ -265,6 +286,27 @@ async function fetchVehicles(
   if (String(data.routeId) !== route.routeId || !Array.isArray(data.buses))
     throw new Error("实时线路数据异常，请刷新重试");
   return data.buses;
+}
+
+export async function getSchedulePlates(routeId: string, signal: AbortSignal) {
+  // 待发车辆可能仍在执行反向班次，排班 BusId 对应车辆 deviceNo。
+  const results = await Promise.allSettled(
+    [0, 1].map((direction) => fetchVehicles({ routeId, direction }, signal)),
+  );
+  const plates = new Map<string, string>();
+  for (const result of results) {
+    if (result.status !== "fulfilled") continue;
+    for (const { deviceNo, plateNo } of result.value) {
+      const plate = plateNo?.trim();
+      if (!deviceNo || !plate) continue;
+      const previous = plates.get(deviceNo);
+      plates.set(
+        deviceNo,
+        previous === undefined || previous === plate ? plate : "",
+      );
+    }
+  }
+  return plates;
 }
 
 export async function getDynamicVehicle(

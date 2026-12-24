@@ -24,6 +24,33 @@ function getSegmentDistance(
   );
 }
 
+export function scheduledDuration(
+  sections: Record<number, LineStop>,
+  target: number,
+) {
+  if (target <= 1) return null;
+  let seconds = 0;
+  for (let i = 2; i <= target; i++) {
+    const eta = sections[i]?.preStationEta;
+    if (typeof eta !== "number" || !Number.isFinite(eta) || eta <= 0)
+      return null;
+    seconds += eta;
+  }
+  return Math.ceil(seconds / 60);
+}
+
+export function scheduledArrival(departure: string, minutes: number) {
+  const [h, m] = departure.split(":").map(Number);
+  const total = h * 60 + m + minutes;
+  const hour = String(Math.floor(total / 60) % 24).padStart(2, "0");
+  return (
+    (total >= 1440 ? "次日 " : "") +
+    hour +
+    ":" +
+    String(total % 60).padStart(2, "0")
+  );
+}
+
 /**
  * 估算公交到站时间（分钟）
  */

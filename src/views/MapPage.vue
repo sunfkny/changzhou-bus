@@ -26,12 +26,16 @@ import {
   gpsMaxAge,
   getLineGPSList,
   getDayPlanTime,
+  getSchedulePlates,
+  getTimeList,
 } from "../api/bus";
 import { LineType } from "../types/bus";
 import type { StationInfo, BusInfo, LineStop } from "../types/bus";
 import { haversineDistance } from "../utils/haversine";
 import {
   estimateArrivalTime,
+  scheduledDuration,
+  scheduledArrival,
 } from "../utils/estimateArrivalTime";
 import { wgs84ToGcj02 } from "../utils/gcj02";
 import { useFavorites } from "../composables/useFavorites";
@@ -89,9 +93,22 @@ const gpsQuery = useQuery({
 
 const showSchedule = ref(false);
 const now = useTimestamp({ interval: 1000 });
+const shanghaiTime = new Intl.DateTimeFormat("sv-SE", {
+  timeZone: "Asia/Shanghai",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hourCycle: "h23",
+});
+const localMinute = computed(() => shanghaiTime.format(now.value));
+const serviceDay = computed(() => localMinute.value.slice(0, 10));
+const clock = computed(() => localMinute.value.slice(-5));
 const scheduleQuery = useQuery({
   queryKey: computed(() => [
     "schedule",
+    serviceDay.value,
     Number(props.lineId),
     Number(props.lineType),
   ]),
@@ -273,7 +290,143 @@ const routePaths = computed(() =>
   ),
 );
 
-const schedule = computed(() => scheduleQuery.data.value ?? []);
+const timetableQuery = useQuery({
+  ...realtimeOptions,
+  queryKey: computed(() => [
+    "timetable",
+    props.lineId,
+    props.lineType,
+    serviceDay.value,
+  ]),
+  enabled: computed(() => showSchedule.value && !!currentLine.value),
+  queryFn: ({ signal }) => getTimeList(currentLine.value!, signal),
+  staleTime: 5 * 60 * 1000,
+});
+const fullDay = computed(() => !!timetableQuery.data.value?.times.length);
+const duration = computed(() =>
+  scheduledDuration(sections.value, selectedStation.value?.Sort ?? 0),
+);
+const plateQuery = useQuery({
+  ...realtimeOptions,
+  queryKey: computed(() => [
+    "schedulePlates",
+    routeQuery.data.value?.routeId,
+    serviceDay.value,
+  ]),
+  enabled: computed(
+    () =>
+      showSchedule.value &&
+      routeQuery.isSuccess.value &&
+      !busQuery.isError.value &&
+      !!scheduleQuery.data.value?.length,
+  ),
+  queryFn: ({ signal }) =>
+    getSchedulePlates(routeQuery.data.value!.routeId, signal),
+  staleTime: 60000,
+});
+const schedule = computed(() => {
+  const plans = new Map(
+    (scheduleQuery.data.value ?? [])
+      .filter((p) => p.Plan_Time.startsWith(serviceDay.value + " "))
+      .map((p) => [p.Plan_Time.slice(11, 16), p] as const),
+  );
+  const times = fullDay.value
+    ? timetableQuery.data.value!.times
+    : [...plans.keys()].sort();
+  return times.map((time) => {
+    const plan = plans.get(time);
+    return {
+      time,
+      arrival:
+        duration.value === null ? null : scheduledArrival(time, duration.value),
+      plan,
+      plate: plan && plateQuery.data.value?.get(String(plan.BusId)),
+    };
+  });
+});
+const locating = ref(false);
+const locationMessage = ref("");
+let lookup: AbortController | undefined;
+watch(showSchedule, () => {
+  lookup?.abort();
+  locating.value = false;
+  locationMessage.value = "";
+});
+onUnmounted(() => lookup?.abort());
+
+async function locateScheduledBus(deviceNo: string, plate: string) {
+  const line = currentLine.value;
+  const active = routeQuery.data.value;
+  if (!line || !active || locating.value) return;
+  lookup = new AbortController();
+  const { signal } = lookup;
+  locating.value = true;
+  locationMessage.value = "正在查询车辆位置…";
+  try {
+    const directions = [active.direction, 1 - active.direction];
+    const results = await Promise.allSettled(
+      directions.map(async (direction) => {
+        const vehicles = await getDynamicVehicle(
+          { ...active, direction },
+          stations.value,
+          signal,
+        );
+        return vehicles
+          .filter((b) => b.deviceNo === deviceNo && b.plateNo === plate)
+          .map((bus) => ({ bus, direction }));
+      }),
+    );
+    if (signal.aborted) return;
+    const matches = results
+      .flatMap((r) => (r.status === "fulfilled" ? r.value : []))
+      .sort((a, b) => b.bus.gpsTimestamp - a.bus.gpsTimestamp);
+    if (
+      !matches.length ||
+      matches[0].bus.gpsTimestamp === matches[1]?.bus.gpsTimestamp
+    ) {
+      locationMessage.value = results.some((r) => r.status === "rejected")
+        ? "车辆位置查询失败"
+        : plate + " 暂无可靠的实时定位";
+      return;
+    }
+    const { bus, direction } = matches[0];
+    const origin = trackingOrigin();
+    if (direction !== active.direction) {
+      const type =
+        line.Line_Type === LineType.DOWN ? LineType.UP : LineType.DOWN;
+      const lines = await getLineList({
+        Line_Id: line.Line_Id,
+        Line_Type: type,
+      });
+      const reverse = lines.find(
+        (l) => l.Line_Type === type && l.Line_Id === line.Line_Id,
+      );
+      if (!reverse) throw Error();
+      const stops = await getListByLine(reverse.Line_Id, type);
+      const mapping = await resolveRoute(reverse, stops, signal);
+      if (signal.aborted) return;
+      if (mapping.routeId !== active.routeId || mapping.direction !== direction)
+        throw Error();
+      await router.replace({
+        name: "map",
+        params: { lineId: reverse.Line_Id, lineType: type },
+      });
+      await nextTick();
+    }
+    if (signal.aborted) return;
+    showSchedule.value = false;
+    trackBus(
+      direction === active.direction
+        ? bus
+        : { ...bus, nextSort: null, nextEta: null, nextDistance: null },
+      origin,
+    );
+  } catch {
+    if (!signal.aborted) locationMessage.value = "无法确认车辆位置和方向";
+  } finally {
+    if (!signal.aborted) locating.value = false;
+  }
+}
 const trackedBus = ref<{
   origin: { path: string; query: typeof route.query };
   bus: BusInfo;
@@ -295,6 +448,22 @@ watchEffect(() => {
   )
     cancelTracking();
 });
+const nextIndex = computed(() =>
+  schedule.value.findIndex((item) => item.time >= clock.value),
+);
+const scheduleList = useTemplateRef("scheduleList");
+watch(
+  [scheduleList, fullDay],
+  ([list]) => {
+    if (!list || !fullDay.value) return;
+    const row = list.querySelector<HTMLElement>("[data-next]");
+    list.scrollTop = row
+      ? Math.max(0, row.offsetTop - row.offsetHeight)
+      : list.scrollHeight;
+  },
+  { flush: "post" },
+);
+
 const selectedBusForInfo = computed(() => trackedBus.value?.bus ?? null);
 
 const selectedBusNextStationName = computed(
@@ -1132,52 +1301,102 @@ async function switchDirection() {
 
     <!-- 发车时刻表 Drawer -->
     <Drawer v-model:open="showSchedule">
-      <DrawerContent>
+      <DrawerContent @close-auto-focus.prevent>
         <DrawerHeader>
           <DrawerTitle>发车时刻表</DrawerTitle>
-        </DrawerHeader>
-        <div class="overflow-y-auto px-4 pb-6 max-h-[60dvh]">
-          <div
-            v-if="schedule.length === 0"
-            class="text-center text-gray-400 py-8 text-sm"
+          <p v-if="detail" class="text-xs text-gray-500">
+            首班 {{ detail.startTime }} 末班 {{ detail.endTime }}
+          </p>
+          <p
+            v-if="timetableQuery.data.value?.operator"
+            class="text-xs text-gray-500"
           >
-            暂无发车数据
-          </div>
+            {{ timetableQuery.data.value.operator }}
+          </p>
+          <p v-if="locationMessage" role="status" class="text-sm text-blue-600">
+            {{ locationMessage }}
+          </p>
+          <p class="text-sm text-gray-500">
+            {{ currentLine?.Start_Station_Name }} →
+            {{ currentLine?.End_Station_Name }}
+          </p>
+          <p v-if="duration !== null" class="text-xs text-gray-500">
+            始发站发车 → 预计到达{{ selectedStation?.Station_Name }}（约
+            {{ duration }} 分钟）
+          </p>
+        </DrawerHeader>
+        <div
+          v-if="
+            !fullDay &&
+            (timetableQuery.isLoading.value || scheduleQuery.isLoading.value)
+          "
+          class="text-center py-8 text-sm text-gray-500"
+        >
+          正在查询时刻表…
+        </div>
+        <div
+          v-else-if="!schedule.length"
+          class="text-center py-8 text-sm text-gray-500"
+        >
+          {{
+            timetableQuery.isError.value || scheduleQuery.isError.value
+              ? "时刻表查询失败"
+              : "暂无发车数据"
+          }}
+        </div>
+        <template v-else>
+          <p v-if="!fullDay" class="text-center text-sm text-gray-500">
+            全天时刻表暂不可用，仅显示剩余班次
+          </p>
           <div
-            v-for="item in schedule"
-            :key="item.BusId"
-            class="flex items-center gap-3 py-3 border-b border-gray-50"
+            ref="scheduleList"
+            class="relative overflow-y-auto px-4 pb-6 max-h-[60dvh]"
           >
             <div
-              class="w-8 h-8 bg-blue-50 rounded-full flex items-center justify-center flex-shrink-0"
+              v-for="(item, index) in schedule"
+              :key="index + '-' + item.time"
+              :data-next="index === nextIndex ? '' : undefined"
+              class="flex items-center gap-3 py-3 px-2 border-b border-gray-100"
+              :class="
+                item.time < clock
+                  ? 'text-gray-400'
+                  : index === nextIndex
+                    ? 'text-blue-700 bg-blue-50'
+                    : 'text-gray-800'
+              "
             >
-              <svg
-                class="w-4 h-4 text-blue-500"
-                fill="none"
-                stroke="currentColor"
-                viewBox="0 0 24 24"
+              <div class="tabular-nums">
+                <div class="font-semibold">{{ item.time }}</div>
+                <div v-if="item.arrival" class="text-xs whitespace-nowrap">
+                  预计 {{ item.arrival }} 到站
+                </div>
+              </div>
+              <span
+                v-if="item.time < clock"
+                class="rounded bg-gray-100 text-xs px-2 py-1"
+                >发车时间已过</span
               >
-                <path
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  stroke-width="2"
-                  d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
-                />
-              </svg>
-            </div>
-            <div class="flex-1 min-w-0">
-              <div class="text-sm font-medium text-gray-800">
-                {{ item.Plan_Time }}
-              </div>
-              <div class="text-xs text-gray-400 truncate">
-                {{ item.Start_Station_Name }} → {{ item.End_Station_Name }}
-              </div>
-              <div class="text-xs text-gray-500 mt-0.5">
-                {{ item.driverName }} {{ item.BusId }}
+              <span
+                v-else-if="index === nextIndex"
+                class="rounded bg-blue-100 text-xs px-2 py-1"
+                >{{ item.time === clock ? "当前班次" : "下一班" }}</span
+              >
+              <div v-if="item.plan" class="ml-auto text-right text-xs">
+                <button
+                  v-if="item.plate"
+                  :disabled="locating"
+                  class="font-medium py-1 text-blue-600 underline underline-offset-2"
+                  @click="
+                    locateScheduledBus(String(item.plan.BusId), item.plate)
+                  "
+                >
+                  {{ item.plate }}
+                </button>
+                <div>{{ item.plan.driverName }} {{ item.plan.BusId }}</div>
               </div>
             </div>
           </div>
-        </div>
+        </template>
       </DrawerContent>
     </Drawer>
   </div>
