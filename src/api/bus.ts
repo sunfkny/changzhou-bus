@@ -165,6 +165,19 @@ export function matchesLine(line: LineInfo, r: StationLine) {
   );
 }
 
+export function findLineStop(
+  stops: StationInfo[],
+  station: Pick<StationInfo, "stationCode" | "Station_Name">,
+) {
+  const byCode = stops.filter((s) => s.stationCode === station.stationCode);
+  if (byCode.length === 1) return byCode[0];
+  // 两套接口可能对调道路两侧的站号，站名仅在已确认的方向内匹配。
+  const byName = (byCode.length ? byCode : stops).filter(
+    (s) => normalize(s.Station_Name) === normalize(station.Station_Name),
+  );
+  return byName.length === 1 ? byName[0] : undefined;
+}
+
 export async function resolveRoute(
   line: LineInfo,
   stations: StationInfo[],
