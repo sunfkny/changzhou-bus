@@ -1006,15 +1006,18 @@ async function switchDirection() {
     </div>
 
     <Drawer v-model:open="busDrawerOpen" :modal="false">
-      <DrawerContent class="overflow-y-auto">
-        <DrawerHeader>
+      <DrawerContent>
+        <DrawerHeader class="shrink-0">
           <div class="flex items-center justify-between gap-3 px-4">
             <DrawerTitle>{{
               selectedBusForInfo?.plateNo || "公交车信息"
             }}</DrawerTitle>
           </div>
         </DrawerHeader>
-        <div v-if="selectedBusForInfo" class="px-4 pb-6">
+        <div
+          v-if="selectedBusForInfo"
+          class="min-h-0 overflow-y-auto px-4 pb-6"
+        >
           <div class="grid grid-cols-2 gap-3 text-sm">
             <div class="bg-gray-50 rounded-xl p-3">
               <div class="text-gray-500 text-xs mb-1">编号</div>
