@@ -1,2 +1,2 @@
-bun run format
-bun run lint:fix
+pnpm run format
+pnpm run lint:fix
