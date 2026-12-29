@@ -1,6 +1,9 @@
 import type { LatLng } from "../types/bus";
 
-export function vehicleAngle(position: LatLng, paths: LatLng[][]) {
+export function vehicleAngle(
+  { longitude, latitude }: LatLng,
+  paths: LatLng[][],
+) {
   let nearest = Infinity;
   let angle = 0;
   const rad = Math.PI / 180;
@@ -12,8 +15,8 @@ export function vehicleAngle(position: LatLng, paths: LatLng[][]) {
         dy = b.latitude - a.latitude;
       const lengthSquared = dx * dx + dy * dy;
       if (!lengthSquared) continue;
-      const x = position.longitude - a.longitude,
-        y = position.latitude - a.latitude;
+      const x = longitude - a.longitude,
+        y = latitude - a.latitude;
       const t = Math.max(0, Math.min(1, (x * dx + y * dy) / lengthSquared));
       const distance = (x - t * dx) ** 2 + (y - t * dy) ** 2;
       if (distance >= nearest) continue;

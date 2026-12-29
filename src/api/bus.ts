@@ -16,6 +16,28 @@ import type {
 } from "@/types/bus";
 
 const BASE_URL = "https://nczxserv.czsmk.com:8444";
+const requestTimeout = 8000;
+
+function requestSignal(signal?: AbortSignal) {
+  if (signal?.aborted) return signal;
+  if (
+    typeof AbortSignal.timeout === "function" &&
+    typeof AbortSignal.any === "function"
+  ) {
+    const deadline = AbortSignal.timeout(requestTimeout);
+    return signal ? AbortSignal.any([signal, deadline]) : deadline;
+  }
+
+  const controller = new AbortController();
+  const cancel = () => controller.abort(signal?.reason);
+  const timer = setTimeout(() => {
+    signal?.removeEventListener("abort", cancel);
+    controller.abort(new DOMException("请求超时", "TimeoutError"));
+  }, requestTimeout);
+  signal?.addEventListener("abort", cancel, { once: true });
+  controller.signal.onabort = () => clearTimeout(timer);
+  return controller.signal;
+}
 
 /**
  * 封装请求方法
@@ -23,6 +45,7 @@ const BASE_URL = "https://nczxserv.czsmk.com:8444";
 async function request<T>(
   path: string,
   params: Record<string, unknown> = {},
+  signal?: AbortSignal,
 ): Promise<T> {
   const url = new URL(`${BASE_URL}${path}`);
   Object.entries(params).forEach(([key, value]) => {
@@ -31,7 +54,7 @@ async function request<T>(
     }
   });
 
-  const response = await fetch(url.toString());
+  const response = await fetch(url, { signal: requestSignal(signal) });
   if (!response.ok) {
     throw new Error(`HTTP ${response.status}`);
   }
@@ -54,8 +77,9 @@ export async function getLineList(
     Line_Type?: number;
     Line_Name?: string;
   } = {},
+  signal?: AbortSignal,
 ): Promise<LineInfo[]> {
-  return request<LineInfo[]>("/dgbus/xzBusLine/cz/getLineList", params);
+  return request<LineInfo[]>("/dgbus/xzBusLine/cz/getLineList", params, signal);
 }
 
 /**
@@ -67,11 +91,13 @@ export async function getLineList(
 export async function getListByLine(
   lineId: number,
   lineType: number,
+  signal?: AbortSignal,
 ): Promise<StationInfo[]> {
-  return request<StationInfo[]>("/dgbus/xzBusLine/cz/getListByLine", {
-    Line_Id: lineId,
-    Line_Type: lineType,
-  });
+  return request<StationInfo[]>(
+    "/dgbus/xzBusLine/cz/getListByLine",
+    { Line_Id: lineId, Line_Type: lineType },
+    signal,
+  );
 }
 
 /**
@@ -122,7 +148,7 @@ async function stationRequest<T>(
     headers:
       verb === "POST" ? { "Content-Type": "application/json" } : undefined,
     body: verb === "POST" ? JSON.stringify(params) : undefined,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    signal: requestSignal(signal),
   }).catch((error) => {
     if (signal.aborted) throw error;
     throw new Error(
@@ -387,6 +413,7 @@ export async function getLineGPS(
 export async function getLineGPSList(
   lineId: number,
   lineType: number,
+  signal?: AbortSignal,
 ): Promise<{ Type: number; gps: string }[]> {
   return request<{ Type: number; gps: string }[]>(
     "/dgbus/xzBusLine/cz/getLineGPSList",
@@ -394,6 +421,7 @@ export async function getLineGPSList(
       Line_Id: lineId,
       Line_Type: lineType,
     },
+    signal,
   );
 }
 

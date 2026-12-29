@@ -1,3 +1,5 @@
+import type { StationInfo } from "../types/bus";
+
 /**
  * Haversine公式计算两点距离（米）
  */
@@ -23,4 +25,27 @@ export function haversineDistance(
 
   const c = 2 * Math.asin(Math.sqrt(a));
   return EARTH_RADIUS * c;
+}
+
+export function nearestStation(
+  stations: StationInfo[],
+  position: { lng: number; lat: number } | null,
+): StationInfo | null {
+  if (!position) return null;
+  let nearest: StationInfo | null = null;
+  let minDistance = 2000;
+  for (const station of stations) {
+    const { longitude, latitude } = station.LatLng;
+    const distance = haversineDistance(
+      position.lng,
+      position.lat,
+      longitude,
+      latitude,
+    );
+    if (distance < minDistance) {
+      nearest = station;
+      minDistance = distance;
+    }
+  }
+  return nearest;
 }

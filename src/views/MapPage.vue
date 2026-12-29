@@ -10,12 +10,14 @@ import {
   useTemplateRef,
 } from "vue";
 import { useRouter, useRoute } from "vue-router";
-import { useQuery, useQueryClient } from "@tanstack/vue-query";
+import { useQuery } from "@tanstack/vue-query";
 import {
   useGeolocation,
   useDocumentVisibility,
+  useElementSize,
   useIntervalFn,
   useTimestamp,
+  useTimeoutFn,
 } from "@vueuse/core";
 import {
   getLineList,
@@ -31,8 +33,9 @@ import {
   getTimeList,
 } from "../api/bus";
 import { LineType } from "../types/bus";
-import type { StationInfo, BusInfo, LineStop } from "../types/bus";
-import { haversineDistance } from "../utils/haversine";
+import type { StationInfo, BusInfo, LineStop, LatLng } from "../types/bus";
+import { loadAMap } from "../utils/amap";
+import { nearestStation } from "../utils/haversine";
 import { vehicleAngle } from "../utils/vehicleDirection";
 import {
   estimateArrivalTime,
@@ -45,6 +48,7 @@ import Drawer from "../components/ui/drawer/Drawer.vue";
 import DrawerContent from "../components/ui/drawer/DrawerContent.vue";
 import DrawerHeader from "../components/ui/drawer/DrawerHeader.vue";
 import DrawerTitle from "../components/ui/drawer/DrawerTitle.vue";
+import DrawerDescription from "../components/ui/drawer/DrawerDescription.vue";
 import busIconUrl from "../assets/busQuery/ssgj.png";
 
 const props = defineProps<{
@@ -54,43 +58,51 @@ const props = defineProps<{
 
 const router = useRouter();
 const route = useRoute();
-const queryClient = useQueryClient();
 const { isFavorited, toggleFavorite } = useFavorites();
 
 // --- Queries ---
 
+const lineOptions = {
+  enabled: computed(() => !!props.lineId && !!props.lineType),
+  retry: 1,
+};
 const lineInfoQuery = useQuery({
+  ...lineOptions,
   queryKey: computed(() => [
     "lineInfo",
     Number(props.lineId),
     Number(props.lineType),
   ]),
-  queryFn: () =>
-    getLineList({
-      Line_Id: Number(props.lineId),
-      Line_Type: Number(props.lineType),
-    }),
-  enabled: computed(() => !!props.lineId && !!props.lineType),
+  queryFn: ({ signal }) =>
+    getLineList(
+      {
+        Line_Id: Number(props.lineId),
+        Line_Type: Number(props.lineType),
+      },
+      signal,
+    ),
 });
 
 const stationsQuery = useQuery({
+  ...lineOptions,
   queryKey: computed(() => [
     "stations",
     Number(props.lineId),
     Number(props.lineType),
   ]),
-  queryFn: () => getListByLine(Number(props.lineId), Number(props.lineType)),
-  enabled: lineInfoQuery.isSuccess,
+  queryFn: ({ signal }) =>
+    getListByLine(Number(props.lineId), Number(props.lineType), signal),
 });
 
 const gpsQuery = useQuery({
+  ...lineOptions,
   queryKey: computed(() => [
     "gps",
     Number(props.lineId),
     Number(props.lineType),
   ]),
-  queryFn: () => getLineGPSList(Number(props.lineId), Number(props.lineType)),
-  enabled: lineInfoQuery.isSuccess,
+  queryFn: ({ signal }) =>
+    getLineGPSList(Number(props.lineId), Number(props.lineType), signal),
 });
 
 const showSchedule = ref(false);
@@ -121,7 +133,19 @@ const scheduleQuery = useQuery({
 });
 
 const currentLine = computed(() => lineInfoQuery.data.value?.[0] ?? null);
-const stations = computed(() => stationsQuery.data.value ?? []);
+function validRoutePoint(point?: LatLng) {
+  return (
+    !!point &&
+    point.longitude > 0 &&
+    point.longitude <= 180 &&
+    point.latitude > 0 &&
+    point.latitude <= 90
+  );
+}
+const stations = computed(
+  () =>
+    stationsQuery.data.value?.filter((s) => validRoutePoint(s?.LatLng)) ?? [],
+);
 const visibility = useDocumentVisibility();
 const realtimeOptions = {
   retry: false,
@@ -138,10 +162,11 @@ const routeQuery = useQuery({
     currentLine.value?.Start_Station_Name,
     currentLine.value?.End_Station_Name,
   ]),
-  enabled: computed(() => !!currentLine.value && stationsQuery.isSuccess.value),
+  enabled: computed(() => !!currentLine.value && stations.value.length > 0),
   queryFn: ({ signal }) =>
     resolveRoute(currentLine.value!, stations.value, signal),
   staleTime: 30 * 60 * 1000,
+  refetchInterval: (q) => (q.state.error ? 30000 : false),
 });
 const detailQuery = useQuery({
   ...realtimeOptions,
@@ -154,7 +179,7 @@ const detailQuery = useQuery({
     () => routeQuery.isSuccess.value && visibility.value === "visible",
   ),
   queryFn: ({ signal }) => getLineInfo(routeQuery.data.value!, signal),
-  refetchInterval: (q) => (q.state.error ? false : 30000),
+  refetchInterval: 30000,
 });
 const detail = computed(() =>
   detailQuery.isError.value ? undefined : detailQuery.data.value,
@@ -194,18 +219,17 @@ const busQuery = useQuery({
       signal,
       detail.value,
     ),
-  refetchInterval: (q) => (q.state.error ? false : 5000),
+  refetchInterval: (q) => (q.state.error ? 15000 : 5000),
 });
 const realtimeError = computed(
   () => routeQuery.error.value ?? busQuery.error.value,
 );
 
 const buses = computed<BusInfo[]>((previous) => {
-  const fresh = realtimeError.value
-    ? []
-    : (busQuery.data.value?.filter(
-        (b) => now.value - b.gpsTimestamp <= gpsMaxAge,
-      ) ?? []);
+  const fresh =
+    busQuery.data.value?.filter(
+      (b) => now.value - b.gpsTimestamp <= gpsMaxAge,
+    ) ?? [];
   return previous?.length === fresh.length &&
     fresh.every((bus, i) => bus === previous[i])
     ? previous
@@ -227,10 +251,10 @@ let stationMarkerRefs: Array<{ marker: AMap.Marker; station: StationInfo }> =
   [];
 
 const mapReady = ref(false);
-const hasDrawn = ref(false);
+const mapFailed = ref(false);
+let hasDrawn = false;
 const hasLocated = ref(false);
 
-const selectedStation = ref<StationInfo | null>(null);
 const showStationList = ref(false);
 
 const stationFilter = ref("");
@@ -253,6 +277,8 @@ function trackingOrigin() {
   );
 }
 function trackBus(bus: BusInfo, origin = trackingOrigin()) {
+  stopLocating();
+  hasLocated.value = false;
   trackedBus.value = {
     bus,
     origin,
@@ -266,15 +292,25 @@ function cancelTracking() {
   }
 }
 
-const { coords: geoCoords } = useGeolocation({ enableHighAccuracy: true });
+const geo = useGeolocation({ enableHighAccuracy: true, timeout: 10000 });
 const userPosition = computed(() => {
-  if (geoCoords.value.latitude === 0 && geoCoords.value.longitude === 0)
+  const { longitude, latitude } = geo.coords.value;
+  if (
+    geo.error.value ||
+    !Number.isFinite(longitude) ||
+    !Number.isFinite(latitude) ||
+    Math.abs(longitude) > 180 ||
+    Math.abs(latitude) > 90 ||
+    (longitude === 0 && latitude === 0)
+  )
     return null;
-  const converted = wgs84ToGcj02(
-    geoCoords.value.longitude,
-    geoCoords.value.latitude,
-  );
-  return { lng: converted.lng, lat: converted.lat };
+  return wgs84ToGcj02(longitude, latitude);
+});
+const selectedStation = computed(() => {
+  const id = route.query.station;
+  if (id)
+    return stations.value.find((s) => String(s.Station_Id) === id) ?? null;
+  return nearestStation(stations.value, userPosition.value);
 });
 
 // --- Computed ---
@@ -282,17 +318,40 @@ const userPosition = computed(() => {
 const gpsData = computed(() => gpsQuery.data.value ?? []);
 const routePaths = computed(() =>
   gpsData.value.map(({ gps }) =>
-    gps
+    (gps ?? "")
       .split(";")
       .map((pair) => {
         const [longitude, latitude] = pair.split(",").map(Number);
         return { longitude, latitude };
       })
-      .filter(
-        (p) => Number.isFinite(p.longitude) && Number.isFinite(p.latitude),
-      ),
+      .filter(validRoutePoint),
   ),
 );
+
+const mapIssue = computed(() => {
+  if (mapFailed.value) return { message: "地图加载失败", retry: initMap };
+  if (
+    stationsQuery.isError.value ||
+    (stationsQuery.isSuccess.value && !stations.value.length)
+  )
+    return { message: "站点加载失败", retry: stationsQuery.refetch };
+  if (
+    gpsQuery.isError.value ||
+    (gpsQuery.isSuccess.value &&
+      !routePaths.value.some((path) => path.length >= 2))
+  )
+    return { message: "线路轨迹加载失败", retry: gpsQuery.refetch };
+  if (
+    lineInfoQuery.isError.value ||
+    (lineInfoQuery.isSuccess.value && !currentLine.value)
+  )
+    return { message: "线路信息加载失败", retry: lineInfoQuery.refetch };
+  if (routeQuery.isError.value)
+    return { message: "实时线路查询失败", retry: routeQuery.refetch };
+  if (busQuery.isError.value)
+    return { message: "车辆位置更新失败", retry: busQuery.refetch };
+  return null;
+});
 
 const timetableQuery = useQuery({
   ...realtimeOptions,
@@ -528,6 +587,17 @@ const busDrawerOpen = computed({
     if (!open) cancelTracking();
   },
 });
+const busDetails = useTemplateRef("busDetails");
+const { height: busDrawerHeight } = useElementSize(
+  () => busDetails.value?.parentElement,
+  undefined,
+  { box: "border-box" },
+);
+const gpsTime = new Intl.DateTimeFormat("zh-CN", {
+  timeZone: "Asia/Shanghai",
+  hour12: false,
+  timeStyle: "medium",
+});
 
 const currentDirection = computed(() => {
   const s = stations.value;
@@ -591,8 +661,13 @@ function getBusMarkerContent() {
 
 // --- Watchers ---
 
-watch(selectedStation, () => {
+watch(selectedStation, (current, previous) => {
   stationMarkerRefs.forEach(({ marker, station }) => {
+    if (
+      station.Station_Id !== current?.Station_Id &&
+      station.Station_Id !== previous?.Station_Id
+    )
+      return;
     const { content, offset } = getStationMarkerContent(station);
     marker.setContent(content);
     marker.setOffset(offset);
@@ -606,52 +681,35 @@ const trafficColors: Record<string, string> = {
   拥堵: "#f97316",
   严重拥堵: "#dc2626",
 };
-watch([stations, gpsData, mapReady], ([s, g, ready]) => {
-  if (ready && s.length && g.length) drawMap(g);
+watch([() => props.lineId, () => props.lineType], () => {
+  trackedBus.value = null;
+  hasDrawn = false;
+  hasLocated.value = false;
 });
+watch(
+  [stations, gpsData, mapReady],
+  ([stops, paths, ready], [prevStops, prevPaths, wasReady]) => {
+    if (!ready) return;
+    if (!wasReady || stops !== prevStops) drawStations();
+    if (!wasReady || paths !== prevPaths) drawPaths();
+    if (!hasDrawn && !hasLocated.value && !trackedBus.value) fitRoute();
+  },
+  { flush: "post" },
+);
 watch([buses, mapReady, routePaths, () => trackedBus.value?.bus.LatLng], () => {
   if (mapReady.value) updateBusMarkers();
 });
-watch([trackedBus, mapReady, hasDrawn], () => {
-  const target = trackedBus.value;
-  if (!mapReady.value || !map || !target) return;
-  map.setZoomAndCenter(
-    16,
-    [target.bus.LatLng.longitude, target.bus.LatLng.latitude],
-    true,
-  );
-});
-
-let autoSelected = false;
-watch([() => props.lineId, () => props.lineType], () => {
-  autoSelected = false;
-  trackedBus.value = null;
-  hasDrawn.value = false;
-  selectedStation.value = null;
-});
-watchEffect(() => {
-  const s = stations.value;
-  const p = userPosition.value;
-  const queryStation = route.query.station as string | undefined;
-  if (s.length === 0) return;
-
-  // 有 URL query 时直接选中对应站点，不再自动选
-  if (queryStation) {
-    const found = s.find((st) => st.Station_Id === queryStation);
-    if (found) {
-      selectedStation.value = found;
-    }
-    return;
-  }
-
-  if (!autoSelected) {
-    autoSelected = true;
-    autoSelectNearestStation();
-  } else if (p && selectedStation.value?.Station_Id === s[0]?.Station_Id) {
-    // userPosition 延迟到达，重新选最近站点
-    autoSelectNearestStation();
-  }
-});
+watch(
+  [trackedBus, () => trackedBus.value?.bus.LatLng, mapReady, busDrawerHeight],
+  ([target, pos, ready], [previous, , wasReady]) => {
+    if (!ready || !map || !target || !pos) return;
+    const center: [number, number] = [pos.longitude, pos.latitude];
+    if (!wasReady || target !== previous)
+      map.setZoomAndCenter(16, center, true);
+    else map.setCenter(center, true);
+  },
+  { flush: "post" },
+);
 
 watchEffect(() => {
   if (showStationList.value && selectedStation.value && stationListEl.value) {
@@ -664,79 +722,61 @@ watchEffect(() => {
   }
 });
 
-watchEffect(() => {
-  const bus = selectedBusForInfo.value;
-  if (!map || !bus?.LatLng) return;
-
-  map.panTo([bus.LatLng.longitude, bus.LatLng.latitude]);
-});
-
 // --- Lifecycle ---
 
-watch(userPosition, (pos) => {
-  if (!pos || !map) return;
-  const m = map;
-  if (userMarker) m.remove(userMarker);
-  userMarker = new window.AMap.Marker({
-    position: [pos.lng, pos.lat],
-    content: `<div style="width:20px;height:20px;background:#3B82F6;border:3px solid white;border-radius:50%;box-shadow:0 2px 8px rgba(59,130,246,0.5)"></div>`,
-    offset: new window.AMap.Pixel(-10, -10),
-    zIndex: 300,
-  });
-  m.add(userMarker);
+watch([userPosition, mapReady], ([pos, ready]) => {
+  if (!map || !ready) return;
+  if (!pos) {
+    if (userMarker) map.remove(userMarker);
+    userMarker = null;
+    return;
+  }
+  if (userMarker) {
+    userMarker.setPosition([pos.lng, pos.lat]);
+  } else {
+    userMarker = new window.AMap.Marker({
+      position: [pos.lng, pos.lat],
+      content: `<div style="width:20px;height:20px;background:#3B82F6;border:3px solid white;border-radius:50%;box-shadow:0 2px 8px rgba(59,130,246,0.5)"></div>`,
+      offset: new window.AMap.Pixel(-10, -10),
+      zIndex: 300,
+    });
+    map.add(userMarker);
+  }
+  if (waitingForLocation.value) centerOnUser(pos);
 });
 
-onMounted(async () => {
-  await nextTick();
-  await initMap();
-});
+onMounted(initMap);
 
 onUnmounted(() => {
-  queryClient.cancelQueries({
-    queryKey: ["buses", Number(props.lineId), Number(props.lineType)],
-  });
+  map?.destroy();
+  map = null;
 });
 
 // --- Map ---
 
 async function initMap() {
   if (map) return;
-
-  await new Promise<void>((resolve) => {
-    if (window.AMap) {
-      resolve();
-      return;
-    }
-    const script = document.createElement("script");
-    script.src =
-      "https://webapi.amap.com/maps?v=2.0&key=95a273969365aef06b70c7fa84375718&plugin=AMap.Geolocation";
-    script.onload = () => resolve();
-    document.head.appendChild(script);
-  });
-
-  await nextTick();
-  if (!mapRef.value) return;
-
-  map = new window.AMap.Map(mapRef.value, {
-    mapStyle: "amap://styles/normal",
-    viewMode: "2D",
-  });
-  mapReady.value = true;
+  mapFailed.value = false;
+  try {
+    await loadAMap();
+    if (!mapRef.value) return;
+    map = new window.AMap.Map(mapRef.value, {
+      mapStyle: "amap://styles/normal",
+      viewMode: "2D",
+    });
+    mapReady.value = true;
+  } catch {
+    mapFailed.value = true;
+    stopLocating();
+  }
 }
 
-function drawMap(gpsList: { Type: number; gps: string }[]) {
+function drawPaths() {
   if (!map) return;
-  const m = map;
-
-  markers.forEach((mk) => m.remove(mk));
-
-  polylines.forEach((p) => m.remove(p));
-  markers = [];
-
+  if (polylines.length) map.remove(polylines);
   polylines = [];
-  stationMarkerRefs = [];
 
-  gpsList.forEach((route, index) => {
+  gpsData.value.forEach((route, index) => {
     const path = routePaths.value[index].map(
       (p) => new window.AMap.LngLat(p.longitude, p.latitude),
     );
@@ -753,9 +793,16 @@ function drawMap(gpsList: { Type: number; gps: string }[]) {
       strokeStyle: route.Type === 1 ? "dashed" : "solid",
       strokeDasharray: [10, 5],
     });
-    m.add(polyline);
     polylines.push(polyline);
   });
+  if (polylines.length) map.add(polylines);
+}
+
+function drawStations() {
+  if (!map) return;
+  if (markers.length) map.remove(markers);
+  markers = [];
+  stationMarkerRefs = [];
 
   stations.value.forEach((station) => {
     const { content, offset } = getStationMarkerContent(station);
@@ -765,15 +812,17 @@ function drawMap(gpsList: { Type: number; gps: string }[]) {
       offset,
     });
     marker.on("click", () => onStationClick(station));
-    m.add(marker);
     markers.push(marker);
     stationMarkerRefs.push({ marker, station });
   });
+  if (markers.length) map.add(markers);
+}
 
-  if (!hasDrawn.value) {
-    m.setFitView([...markers, ...polylines], true, [20, 20, 40, 20]);
-    hasDrawn.value = true;
-  }
+function fitRoute() {
+  hasLocated.value = false;
+  if (!map || (!markers.length && !polylines.length)) return;
+  map.setFitView([...markers, ...polylines], true, [20, 20, 40, 20]);
+  hasDrawn = true;
 }
 
 function updateBusMarkers() {
@@ -811,10 +860,7 @@ function updateBusMarkers() {
       extData: bus.BusId,
       clickable: true,
     });
-    marker.on("click", () => {
-      m.setCenter([bus.LatLng!.longitude, bus.LatLng!.latitude]);
-      trackBus(bus);
-    });
+    marker.on("click", () => trackBus(bus));
     m.add(marker);
     busMarkers.push(marker);
   });
@@ -822,64 +868,72 @@ function updateBusMarkers() {
 
 // --- Interactions ---
 
-function selectStation(station: StationInfo) {
-  selectedStation.value = station;
-  router.replace({ query: { ...route.query, station: station.Station_Id } });
-}
-
 function onStationClick(station: StationInfo) {
-  selectStation(station);
-  map?.panTo([station.LatLng.longitude, station.LatLng.latitude]);
-}
-
-function selectStationFromList(station: StationInfo) {
-  selectStation(station);
+  stopLocating();
+  hasLocated.value = false;
   showStationList.value = false;
-  nextTick(() => {
-    map?.panTo([station.LatLng.longitude, station.LatLng.latitude]);
-  });
+  router.replace({ query: { ...route.query, station: station.Station_Id } });
+  if (!trackedBus.value)
+    map?.setCenter([station.LatLng.longitude, station.LatLng.latitude], true);
 }
 
-function autoSelectNearestStation() {
-  if (stations.value.length === 0) return;
-  if (userPosition.value) {
-    let nearest: StationInfo | null = null;
-    let minDist = Infinity;
-    for (const s of stations.value) {
-      const d = haversineDistance(
-        userPosition.value.lng,
-        userPosition.value.lat,
-        s.LatLng.longitude,
-        s.LatLng.latitude,
-      );
-      if (d < minDist) {
-        minDist = d;
-        nearest = s;
-      }
-    }
-    if (nearest && minDist < 2000) {
-      selectedStation.value = nearest;
-      return;
-    }
-  }
-  selectedStation.value = stations.value[0];
+const locateHint = ref("");
+const { start: clearHintLater } = useTimeoutFn(
+  () => {
+    locateHint.value = "";
+  },
+  5000,
+  { immediate: false },
+);
+function showLocateError(message: string) {
+  stopLocating();
+  locateHint.value = message;
+  clearHintLater();
+}
+const {
+  isPending: waitingForLocation,
+  start: waitForLocation,
+  stop: stopLocating,
+} = useTimeoutFn(() => showLocateError("定位超时，请重试"), 12000, {
+  immediate: false,
+});
+watch(geo.error, (error) => {
+  if (!waitingForLocation.value || !error) return;
+  showLocateError(
+    error.code === 1
+      ? "请在浏览器中允许访问位置后重试"
+      : error.code === 3
+        ? "定位超时，请重试"
+        : "无法获取位置，请检查定位服务后重试",
+  );
+});
+
+function centerOnUser(pos: { lng: number; lat: number }) {
+  if (!map) return;
+  stopLocating();
+  map.setZoomAndCenter(16, [pos.lng, pos.lat], true);
+  hasLocated.value = true;
 }
 
 function locateUser() {
   cancelTracking();
-  if (!map) return;
-  const m = map;
-  if (!hasLocated.value && userPosition.value) {
-    m.setCenter([userPosition.value.lng, userPosition.value.lat]);
-    m.setZoom(16, false);
-    hasLocated.value = true;
-  } else {
-    try {
-      m.setFitView(undefined, false, [20, 20, 40, 20]);
-    } catch (e) {
-      console.error(e);
-    }
-    hasLocated.value = false;
+  locateHint.value = "";
+  if (hasLocated.value) {
+    fitRoute();
+    return;
+  }
+  if (map && userPosition.value) {
+    centerOnUser(userPosition.value);
+    return;
+  }
+  if (!geo.isSupported.value) {
+    showLocateError("当前浏览器或页面不支持定位");
+    return;
+  }
+  waitForLocation();
+  if (!userPosition.value) {
+    geo.pause();
+    geo.resume();
   }
 }
 
@@ -977,9 +1031,31 @@ async function switchDirection() {
       >
         取消车辆定位
       </button>
+      <div
+        v-else-if="mapIssue || !mapReady"
+        class="absolute z-20 top-3 left-1/2 -translate-x-1/2 rounded-full bg-white px-4 py-2 shadow text-sm whitespace-nowrap"
+        role="status"
+      >
+        {{ mapIssue?.message ?? "正在加载地图…" }}
+        <button
+          v-if="mapIssue"
+          class="ml-2 text-blue-700"
+          @click="mapIssue.retry()"
+        >
+          重试
+        </button>
+      </div>
 
       <!-- 定位按钮 -->
+      <span
+        v-if="waitingForLocation || locateHint"
+        role="status"
+        class="absolute bottom-5 right-18 left-3 z-20 ml-auto w-fit rounded-xl bg-white px-3 py-2 text-sm text-gray-700 shadow"
+        >{{ waitingForLocation ? "正在定位…" : locateHint }}</span
+      >
       <button
+        :aria-label="hasLocated ? '返回线路' : '定位到我的位置'"
+        :disabled="waitingForLocation || mapFailed"
         class="absolute bottom-4 right-4 w-12 h-12 bg-white rounded-full shadow-lg flex items-center justify-center z-20 active:bg-gray-100"
         @click="locateUser"
       >
@@ -1006,94 +1082,74 @@ async function switchDirection() {
     </div>
 
     <Drawer v-model:open="busDrawerOpen" :modal="false">
-      <DrawerContent>
-        <DrawerHeader class="shrink-0">
-          <div class="flex items-center justify-between gap-3 px-4">
+      <DrawerContent class="data-[vaul-drawer-direction=bottom]:max-h-[55dvh]">
+        <div
+          ref="busDetails"
+          class="min-h-0 overflow-y-auto px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
+        >
+          <DrawerHeader class="flex-row items-center gap-2 px-0 py-2.5">
             <DrawerTitle>{{
               selectedBusForInfo?.plateNo || "公交车信息"
             }}</DrawerTitle>
-          </div>
-        </DrawerHeader>
-        <div
-          v-if="selectedBusForInfo"
-          class="min-h-0 overflow-y-auto px-4 pb-6"
-        >
-          <div class="grid grid-cols-2 gap-3 text-sm">
-            <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">编号</div>
-              <div class="font-medium text-gray-800">
-                {{ selectedBusForInfo.BusNo || "-" }}
-              </div>
-            </div>
-            <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">GPS 时间（北京时间）</div>
-              <div>
-                {{
-                  new Date(selectedBusForInfo.gpsTimestamp).toLocaleTimeString(
-                    "zh-CN",
-                    {
-                      timeZone: "Asia/Shanghai",
-                      hour12: false,
-                    },
-                  )
-                }}
-              </div>
-            </div>
-            <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">距下一站</div>
-              <div>
-                {{
-                  selectedBusForInfo.nextDistance === null
-                    ? "-"
-                    : selectedBusForInfo.nextDistance + " 米"
-                }}
-              </div>
-            </div>
-            <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">下一站</div>
-              <div class="font-medium text-gray-800">
-                {{ selectedBusNextStationName }}
-              </div>
-            </div>
-            <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">下一站预计到达</div>
-              <div>
-                {{
-                  selectedBusForInfo.nextEta === null
-                    ? "-"
-                    : Math.ceil(selectedBusForInfo.nextEta / 60) + "分钟"
-                }}
-              </div>
-            </div>
-            <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">剩余站数</div>
-              <div class="font-medium text-gray-800">
-                {{
-                  selectedBusRemainingStations === null
-                    ? "-"
-                    : `${selectedBusRemainingStations}站`
-                }}
-              </div>
-            </div>
-            <div class="bg-gray-50 rounded-xl p-3">
-              <div class="text-gray-500 text-xs mb-1">到所选站（估算）</div>
-              <div class="font-medium text-gray-800">
-                {{
-                  selectedBusArrivalTime === null
-                    ? "-"
-                    : `${selectedBusArrivalTime}分钟`
-                }}
-              </div>
-            </div>
+            <DrawerDescription
+              class="flex flex-1 items-center justify-between gap-1 text-xs text-gray-500 tabular-nums"
+            >
+              <span>编号 {{ selectedBusForInfo?.BusNo || "—" }}</span>
+              <span v-if="selectedBusForInfo" title="GPS 时间（北京时间）"
+                >GPS {{ gpsTime.format(selectedBusForInfo.gpsTimestamp) }}</span
+              >
+            </DrawerDescription>
+          </DrawerHeader>
+          <p v-if="mapIssue" role="status" class="mb-2 text-xs text-orange-700">
+            {{ mapIssue.message }}
+            <button class="ml-2 text-blue-700" @click="mapIssue.retry()">
+              重试
+            </button>
+          </p>
+          <div
+            v-if="selectedBusForInfo"
+            class="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-3 rounded-xl bg-gray-50 px-3 py-2.5 text-sm text-gray-800 tabular-nums"
+          >
+            <span class="text-xs text-gray-500">下一站</span>
+            <span class="font-medium">{{ selectedBusNextStationName }}</span>
+            <span class="text-right">{{
+              selectedBusForInfo.nextDistance === null
+                ? "—"
+                : selectedBusForInfo.nextDistance + " 米"
+            }}</span>
+            <span class="text-right font-semibold text-blue-600">{{
+              selectedBusForInfo.nextEta === null
+                ? "—"
+                : Math.ceil(selectedBusForInfo.nextEta / 60) + " 分钟"
+            }}</span>
+            <span class="text-xs text-gray-500">所选站</span>
+            <span class="font-medium">{{
+              selectedStation?.Station_Name ?? "未选择"
+            }}</span>
+            <span class="text-right">{{
+              selectedBusRemainingStations === null
+                ? "—"
+                : selectedBusRemainingStations + " 站"
+            }}</span>
+            <span class="text-right font-semibold text-orange-600">{{
+              selectedBusArrivalTime === null
+                ? "—"
+                : "约 " + selectedBusArrivalTime + " 分钟"
+            }}</span>
           </div>
         </div>
       </DrawerContent>
     </Drawer>
 
-    <!-- 底部面板 -->
-    <div v-if="selectedStation" class="flex-shrink-0 bg-white shadow-lg z-20">
+    <!-- 车辆详情通过 Portal 渲染，地图下方按抽屉实际高度留出空间。 -->
+    <div
+      v-if="trackedBus"
+      class="shrink-0"
+      :style="{ height: busDrawerHeight + 'px' }"
+    ></div>
+    <div v-else class="flex-shrink-0 bg-white shadow-lg z-20">
       <!-- 到站信息 -->
-      <div class="p-4">
+      <div v-if="selectedStation" class="p-4">
         <div class="mb-1">
           <div class="font-medium text-gray-800">
             {{ selectedStation.Station_Name }}
@@ -1143,10 +1199,20 @@ async function switchDirection() {
           }}
         </div>
       </div>
+      <p v-else class="px-4 py-3 text-center text-sm text-gray-500">
+        {{
+          stations.length
+            ? "点选地图或列表中的站点查看到站时间"
+            : stationsQuery.isLoading.value
+              ? "正在加载站点…"
+              : "暂无站点"
+        }}
+      </p>
 
       <!-- 操作按钮 -->
       <div class="flex border-t border-gray-100">
         <button
+          :disabled="!stations.length"
           class="flex-1 py-3 flex items-center justify-center gap-1.5 text-sm text-gray-600 active:bg-gray-50"
           @click="
             stationFilter = '';
@@ -1170,6 +1236,7 @@ async function switchDirection() {
         </button>
         <div class="w-px bg-gray-100"></div>
         <button
+          :disabled="!currentLine"
           class="flex-1 py-3 flex items-center justify-center gap-1.5 text-sm text-gray-600 active:bg-gray-50"
           @click="showSchedule = true"
         >
@@ -1224,7 +1291,7 @@ async function switchDirection() {
               'bg-orange-50 -mx-4 px-4':
                 selectedStation?.Station_Id === station.Station_Id,
             }"
-            @click="selectStationFromList(station)"
+            @click="onStationClick(station)"
           >
             <div
               class="w-6 h-6 rounded-full flex items-center justify-center text-xs flex-shrink-0"
