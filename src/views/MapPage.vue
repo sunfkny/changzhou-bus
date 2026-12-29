@@ -33,6 +33,7 @@ import {
 } from "../api/bus";
 import { LineType } from "../types/bus";
 import type { StationInfo, BusInfo, LineStop, LatLng } from "../types/bus";
+import { planGpsPoll, type GpsPolling } from "../utils/gpsPolling";
 import { loadAMap } from "../utils/amap";
 import { nearestStation } from "../utils/haversine";
 import {
@@ -203,6 +204,7 @@ const sections = computed(() => {
   }
   return result;
 });
+type VehicleSnapshot = { vehicles: BusInfo[]; polling: GpsPolling };
 const busQuery = useQuery({
   ...realtimeOptions,
   queryKey: computed(() => [
@@ -215,14 +217,45 @@ const busQuery = useQuery({
   enabled: computed(
     () => routeQuery.isSuccess.value && visibility.value === "visible",
   ),
-  queryFn: ({ signal }) =>
-    getDynamicVehicle(
+  queryFn: async ({ signal, queryKey }): Promise<VehicleSnapshot> => {
+    const previous = queryClient.getQueryData<VehicleSnapshot>(queryKey);
+    const started = Date.now();
+    const vehicles = await getDynamicVehicle(
       routeQuery.data.value!,
       stations.value,
       signal,
       detail.value,
-    ),
-  refetchInterval: (q) => (q.state.error ? 15000 : 5000),
+    );
+    const timestamp = vehicles.reduce(
+      (latest, bus) => Math.max(latest, bus.gpsTimestamp),
+      0,
+    );
+    const tracked = trackedBus.value?.bus;
+    const sample =
+      tracked &&
+      vehicles.find(
+        (bus) => bus.BusId === tracked.BusId && bus.plateNo === tracked.plateNo,
+      );
+    const received = Date.now();
+    const polling = planGpsPoll(
+      previous?.polling,
+      timestamp,
+      started,
+      received,
+      sample,
+    );
+    return { vehicles, polling };
+  },
+  staleTime: ({ state }) =>
+    state.data && !state.error
+      ? Math.max(0, state.data.polling.nextAt - state.dataUpdatedAt)
+      : 0,
+  refetchInterval: ({ state }) => {
+    if (state.fetchStatus !== "idle") return false;
+    if (state.error) return 15000;
+    if (!state.data) return false;
+    return Math.max(500, state.data.polling.nextAt - Date.now());
+  },
 });
 const realtimeError = computed(
   () => routeQuery.error.value ?? busQuery.error.value,
@@ -230,7 +263,7 @@ const realtimeError = computed(
 
 const buses = computed<BusInfo[]>((previous) => {
   const fresh =
-    busQuery.data.value?.filter(
+    busQuery.data.value?.vehicles.filter(
       (b) => now.value - b.gpsTimestamp <= gpsMaxAge,
     ) ?? [];
   return previous?.length === fresh.length &&
@@ -292,12 +325,17 @@ const visibleStations = computed(() =>
       s.Sort.toString() === stationFilter.value.trim(),
   ),
 );
+function queryWithoutBus() {
+  const query = { ...route.query };
+  delete query.bus;
+  return query;
+}
 function trackingOrigin() {
   return (
     trackedBus.value?.origin ?? {
       path: route.path,
       query: {
-        ...route.query,
+        ...queryWithoutBus(),
         station: selectedStation.value?.Station_Id ?? route.query.station,
       },
     }
@@ -311,12 +349,17 @@ function trackBus(bus: BusInfo, origin = trackingOrigin()) {
     origin,
   };
   followBus(!switching);
+  const id = String(bus.BusId);
+  if (route.query.bus !== id)
+    router.replace({ query: { ...route.query, bus: id } });
 }
 async function cancelTracking() {
   const origin = trackedBus.value?.origin;
   pauseFollowing();
   trackedBus.value = null;
   if (origin && route.path !== origin.path) await router.replace(origin);
+  else if (route.query.bus !== undefined)
+    await router.replace({ query: queryWithoutBus() });
 }
 
 const geo = useGeolocation({ enableHighAccuracy: true, timeout: 10000 });
@@ -1361,6 +1404,26 @@ async function switchDirection() {
     switchingDirection.value = false;
   }
 }
+
+watch(
+  [() => route.query.bus, buses, busQuery.isSuccess, busQuery.isFetching],
+  ([id, list, success, fetching]) => {
+    const current = trackedBus.value?.bus;
+    if (current && String(current.BusId) === id) return;
+    if (current) {
+      pauseFollowing();
+      trackedBus.value = null;
+    }
+    if (id === undefined || !success || fetching) return;
+    const bus = list.find((item) => String(item.BusId) === id);
+    if (bus) trackBus(bus);
+    else {
+      showLocateError("该车辆暂无实时位置");
+      router.replace({ query: queryWithoutBus() });
+    }
+  },
+  { immediate: true, flush: "post" },
+);
 </script>
 
 <template>
