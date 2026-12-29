@@ -10,11 +10,10 @@ import {
   useTemplateRef,
 } from "vue";
 import { useRouter, useRoute } from "vue-router";
-import { useQuery } from "@tanstack/vue-query";
+import { useQuery, useQueryClient } from "@tanstack/vue-query";
 import {
   useGeolocation,
   useDocumentVisibility,
-  useElementSize,
   useIntervalFn,
   useTimestamp,
   useTimeoutFn,
@@ -36,7 +35,13 @@ import { LineType } from "../types/bus";
 import type { StationInfo, BusInfo, LineStop, LatLng } from "../types/bus";
 import { loadAMap } from "../utils/amap";
 import { nearestStation } from "../utils/haversine";
-import { vehicleAngle } from "../utils/vehicleDirection";
+import {
+  vehicleAngle,
+  vehicleMotion,
+  turn,
+  routeBetween,
+} from "../utils/vehicleDirection";
+import { animate, currentView, moveView, type View } from "../utils/mapMotion";
 import {
   estimateArrivalTime,
   scheduledDuration,
@@ -44,12 +49,8 @@ import {
 } from "../utils/estimateArrivalTime";
 import { wgs84ToGcj02 } from "../utils/gcj02";
 import { useFavorites } from "../composables/useFavorites";
-import Drawer from "../components/ui/drawer/Drawer.vue";
-import DrawerContent from "../components/ui/drawer/DrawerContent.vue";
-import DrawerHeader from "../components/ui/drawer/DrawerHeader.vue";
-import DrawerTitle from "../components/ui/drawer/DrawerTitle.vue";
-import DrawerDescription from "../components/ui/drawer/DrawerDescription.vue";
-import busIconUrl from "../assets/busQuery/ssgj.png";
+import MapPanel from "../components/MapPanel.vue";
+import busIconUrl from "../assets/busQuery/vehicle.svg";
 
 const props = defineProps<{
   lineId: string;
@@ -57,12 +58,14 @@ const props = defineProps<{
 }>();
 
 const router = useRouter();
+const queryClient = useQueryClient();
 const route = useRoute();
 const { isFavorited, toggleFavorite } = useFavorites();
 
 // --- Queries ---
 
 const lineOptions = {
+  staleTime: 10 * 60 * 1000,
   enabled: computed(() => !!props.lineId && !!props.lineType),
   retry: 1,
 };
@@ -244,7 +247,16 @@ const stationListEl = useTemplateRef("stationListEl");
 // AMap 实例和覆盖物不可响应式 — Vue Proxy 会破坏 AMap 内部状态
 let map: AMap.Map | null = null;
 let markers: AMap.Marker[] = [];
-let busMarkers: AMap.Marker[] = [];
+type BusMarker = {
+  marker: AMap.Marker;
+  bus: BusInfo;
+  position: LatLng;
+  angle: number;
+  destinationAngle: number;
+  stop: () => void;
+};
+const busMarkers = new Map<string, BusMarker>();
+let accuracyCircle: AMap.Circle | null = null;
 let userMarker: AMap.Marker | null = null;
 let polylines: AMap.Polyline[] = [];
 let stationMarkerRefs: Array<{ marker: AMap.Marker; station: StationInfo }> =
@@ -253,7 +265,22 @@ let stationMarkerRefs: Array<{ marker: AMap.Marker; station: StationInfo }> =
 const mapReady = ref(false);
 const mapFailed = ref(false);
 let hasDrawn = false;
-const hasLocated = ref(false);
+const viewLabels = {
+  overview: "全线",
+  local: "局部",
+  follow: "跟车",
+  both: "同屏",
+};
+type ViewMode = keyof typeof viewLabels;
+const viewMode = ref<ViewMode | "manual">("overview");
+let localView: View | undefined;
+let resizeFrame = 0;
+let stopCamera = () => {};
+let moving = false;
+const mapZoom = ref(0);
+const showNames = computed(
+  () => mapZoom.value >= (viewMode.value === "both" ? 14.75 : 15),
+);
 
 const showStationList = ref(false);
 
@@ -278,18 +305,18 @@ function trackingOrigin() {
 }
 function trackBus(bus: BusInfo, origin = trackingOrigin()) {
   stopLocating();
-  hasLocated.value = false;
+  const switching = !!trackedBus.value;
   trackedBus.value = {
     bus,
     origin,
   };
+  followBus(!switching);
 }
-function cancelTracking() {
+async function cancelTracking() {
   const origin = trackedBus.value?.origin;
+  pauseFollowing();
   trackedBus.value = null;
-  if (origin && route.path !== origin.path) {
-    void router.replace(origin);
-  }
+  if (origin && route.path !== origin.path) await router.replace(origin);
 }
 
 const geo = useGeolocation({ enableHighAccuracy: true, timeout: 10000 });
@@ -491,9 +518,15 @@ async function locateScheduledBus(deviceNo: string, plate: string) {
   }
 }
 const trackedBus = ref<{
-  origin: { path: string; query: typeof route.query };
+  origin: {
+    path: string;
+    query: typeof route.query;
+  };
   bus: BusInfo;
 } | null>(null);
+const viewOptions = computed<ViewMode[]>(() =>
+  trackedBus.value ? ["overview", "follow", "both"] : ["overview", "local"],
+);
 watch(buses, (list) => {
   const target = trackedBus.value;
   if (!target) return;
@@ -528,6 +561,39 @@ watch(
 );
 
 const selectedBusForInfo = computed(() => trackedBus.value?.bus ?? null);
+const gpsAge = computed(() =>
+  Math.max(
+    0,
+    Math.floor(
+      (now.value - (selectedBusForInfo.value?.gpsTimestamp ?? now.value)) /
+        1000,
+    ),
+  ),
+);
+let swipeStart: Touch | undefined;
+function swipeBus(event: TouchEvent) {
+  const start = swipeStart;
+  swipeStart = undefined;
+  const end = event.changedTouches[0];
+  if (!start || !end) return;
+  const dx = end.clientX - start.clientX;
+  if (
+    Math.abs(dx) < 45 ||
+    Math.abs(dx) < Math.abs(end.clientY - start.clientY) * 1.5
+  )
+    return;
+  const current = trackedBus.value?.bus.BusId;
+  const arrivals = selectedStationBuses.value.map((item) => item.bus);
+  const list =
+    arrivals.length > 1 && arrivals.some((b) => b.BusId === current)
+      ? arrivals
+      : buses.value;
+  if (list.length < 2) return;
+  const i = list.findIndex((b) => b.BusId === current);
+  trackBus(
+    list[(Math.max(0, i) + (dx < 0 ? 1 : -1) + list.length) % list.length],
+  );
+}
 
 const selectedBusNextStationName = computed(
   () =>
@@ -581,18 +647,6 @@ const selectedBusArrivalTime = computed(() => {
     )
   );
 });
-const busDrawerOpen = computed({
-  get: () => selectedBusForInfo.value !== null,
-  set: (open: boolean) => {
-    if (!open) cancelTracking();
-  },
-});
-const busDetails = useTemplateRef("busDetails");
-const { height: busDrawerHeight } = useElementSize(
-  () => busDetails.value?.parentElement,
-  undefined,
-  { box: "border-box" },
-);
 const gpsTime = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai",
   hour12: false,
@@ -640,10 +694,17 @@ function getStationMarkerContent(station: StationInfo) {
     station.Sort === 1 || station.Sort === stations.value.length;
   const isSelected = selectedStation.value?.Station_Id === station.Station_Id;
 
+  const content = document.createElement("div");
+  content.className =
+    "route-stop" +
+    (isTerminal ? " terminal" : "") +
+    (isSelected ? " selected" : "");
+  if (isTerminal) content.textContent = String(station.Sort);
+  const label = document.createElement("span");
+  label.textContent = station.Station_Name;
+  content.append(label);
   return {
-    content: isTerminal
-      ? `<div style="width:24px;height:24px;background:${isSelected ? "#F97316" : "#3B82F6"};color:white;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:bold;border:2px solid white;box-shadow:0 2px 8px rgba(0,0,0,0.2)">${station.Sort}</div>`
-      : `<div style="width:${isSelected ? 16 : 12}px;height:${isSelected ? 16 : 12}px;background:${isSelected ? "#F97316" : "white"};border:2px solid ${isSelected ? "#F97316" : "#3B82F6"};border-radius:50%;box-shadow:0 1px 4px rgba(0,0,0,0.15)"></div>`,
+    content,
     offset: new window.AMap.Pixel(
       isTerminal ? -12 : isSelected ? -8 : -6,
       isTerminal ? -12 : isSelected ? -8 : -6,
@@ -654,7 +715,7 @@ function getStationMarkerContent(station: StationInfo) {
 function getBusMarkerContent() {
   const icon = document.createElement("img");
   icon.src = busIconUrl;
-  icon.className = "block w-10 h-5";
+  icon.className = "vehicle-icon";
   icon.alt = "公交车";
   return icon;
 }
@@ -681,10 +742,18 @@ const trafficColors: Record<string, string> = {
   拥堵: "#f97316",
   严重拥堵: "#dc2626",
 };
-watch([() => props.lineId, () => props.lineType], () => {
+watch([() => props.lineId, () => props.lineType], ([line], [previous]) => {
+  stopCamera();
+  moving = false;
+  clearVehicles();
+  stopLocating();
   trackedBus.value = null;
-  hasDrawn = false;
-  hasLocated.value = false;
+  if (line !== previous) {
+    localView = undefined;
+    hasDrawn = false;
+    viewMode.value = "overview";
+  } else if (viewMode.value === "follow" || viewMode.value === "both")
+    viewMode.value = "manual";
 });
 watch(
   [stations, gpsData, mapReady],
@@ -692,21 +761,23 @@ watch(
     if (!ready) return;
     if (!wasReady || stops !== prevStops) drawStations();
     if (!wasReady || paths !== prevPaths) drawPaths();
-    if (!hasDrawn && !hasLocated.value && !trackedBus.value) fitRoute();
+    if (!hasDrawn && viewMode.value === "overview" && !trackedBus.value)
+      fitRoute();
   },
   { flush: "post" },
 );
 watch([buses, mapReady, routePaths, () => trackedBus.value?.bus.LatLng], () => {
   if (mapReady.value) updateBusMarkers();
 });
+watch(mapReady, (ready) => {
+  if (ready && trackedBus.value) followBus(true);
+});
 watch(
-  [trackedBus, () => trackedBus.value?.bus.LatLng, mapReady, busDrawerHeight],
-  ([target, pos, ready], [previous, , wasReady]) => {
-    if (!ready || !map || !target || !pos) return;
-    const center: [number, number] = [pos.longitude, pos.latitude];
-    if (!wasReady || target !== previous)
-      map.setZoomAndCenter(16, center, true);
-    else map.setCenter(center, true);
+  [selectedStation, stations],
+  () => {
+    if (viewMode.value !== "both") return;
+    const view = followView();
+    if (view) goToView(view, 300);
   },
   { flush: "post" },
 );
@@ -726,7 +797,13 @@ watchEffect(() => {
 
 watch([userPosition, mapReady], ([pos, ready]) => {
   if (!map || !ready) return;
+  if (accuracyCircle) map.remove(accuracyCircle);
+  accuracyCircle = null;
   if (!pos) {
+    if (viewMode.value === "both") {
+      viewMode.value = "follow";
+      syncFollow();
+    }
     if (userMarker) map.remove(userMarker);
     userMarker = null;
     return;
@@ -742,12 +819,30 @@ watch([userPosition, mapReady], ([pos, ready]) => {
     });
     map.add(userMarker);
   }
+  const accuracy = geo.coords.value.accuracy;
+  if (Number.isFinite(accuracy) && accuracy > 0) {
+    accuracyCircle = new window.AMap.Circle({
+      center: [pos.lng, pos.lat],
+      radius: accuracy,
+      strokeColor: "#2563eb",
+      strokeOpacity: 0.3,
+      strokeWeight: 1,
+      fillColor: "#3b82f6",
+      fillOpacity: 0.12,
+      bubble: true,
+    });
+    map.add(accuracyCircle);
+  }
   if (waitingForLocation.value) centerOnUser(pos);
+  else if (viewMode.value === "both") syncFollow();
 });
 
 onMounted(initMap);
 
 onUnmounted(() => {
+  cancelAnimationFrame(resizeFrame);
+  stopCamera();
+  clearVehicles();
   map?.destroy();
   map = null;
 });
@@ -763,6 +858,20 @@ async function initMap() {
     map = new window.AMap.Map(mapRef.value, {
       mapStyle: "amap://styles/normal",
       viewMode: "2D",
+    });
+    map.on("dragstart", () => {
+      if (!pinch) pauseFollowing();
+    });
+    map.on("resize", () => {
+      cancelAnimationFrame(resizeFrame);
+      resizeFrame = requestAnimationFrame(() => {
+        if (viewMode.value === "overview") fitRoute();
+        else syncFollow();
+      });
+    });
+    map.on("zoomend", () => {
+      mapZoom.value = map?.getZoom() ?? 0;
+      if (viewMode.value === "follow") syncFollow();
     });
     mapReady.value = true;
   } catch {
@@ -786,6 +895,9 @@ function drawPaths() {
       path,
       strokeColor: route.Type === 1 ? "#FF8853" : "#3B82F6",
       strokeWeight: 8,
+      isOutline: true,
+      outlineColor: "#ffffff",
+      borderWeight: 2,
       strokeOpacity: 1,
       lineJoin: "round",
       lineCap: "round",
@@ -818,63 +930,320 @@ function drawStations() {
   if (markers.length) map.add(markers);
 }
 
+function goToView(target: View, duration = 400) {
+  if (!map) return;
+  stopCamera();
+  moving = true;
+  const m = map;
+  stopCamera = moveView(m, target, duration, () => {
+    moving = false;
+    syncFollow();
+  });
+}
+
+function onManualZoom() {
+  stopLocating();
+  stopCamera();
+  moving = false;
+  if (viewMode.value !== "follow" && viewMode.value !== "local")
+    viewMode.value = "manual";
+}
+
+function touchGeometry(touches: TouchList) {
+  const [a, b] = [touches[0], touches[1]];
+  return {
+    x: (a.clientX + b.clientX) / 2,
+    y: (a.clientY + b.clientY) / 2,
+    span: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY),
+  };
+}
+let pinch: ReturnType<typeof touchGeometry> | undefined;
+
+function startPinch(event: TouchEvent) {
+  if (event.touches.length !== 2) return;
+  pinch = touchGeometry(event.touches);
+  onManualZoom();
+}
+
+function movePinch(event: TouchEvent) {
+  if (!pinch || event.touches.length !== 2) return;
+  const point = touchGeometry(event.touches);
+  const drift = Math.hypot(point.x - pinch.x, point.y - pinch.y);
+  if (drift > 12 + Math.abs(point.span - pinch.span) * 0.5) {
+    pinch = undefined;
+    pauseFollowing();
+  }
+}
+
+function endPinch() {
+  if (!pinch) return;
+  pinch = undefined;
+  if (viewMode.value === "follow") syncFollow();
+}
+
+function pauseFollowing() {
+  stopLocating();
+  stopCamera();
+  moving = false;
+  viewMode.value = "manual";
+}
+
+const routeHeader = useTemplateRef("routeHeader");
+const locationControl = useTemplateRef("locationControl");
+
+function sidebarWidth() {
+  if (!mapRef.value || !routeHeader.value) return 0;
+  const header = routeHeader.value.getBoundingClientRect();
+  const bounds = mapRef.value.getBoundingClientRect();
+  return header.bottom > bounds.top ? header.right - bounds.left : 0;
+}
+
+function focusedView(center: View["center"], zoom: number): View {
+  const offset = sidebarWidth() / 2;
+  if (!map || !offset) return { center, zoom };
+  const pixel = map.lngLatToPixel(center, zoom);
+  const point = map.pixelToLngLat([pixel.getX() - offset, pixel.getY()], zoom);
+  return { center: [point.getLng(), point.getLat()], zoom };
+}
+
+function fitPadding(height: number, both: boolean) {
+  const controls =
+    mapRef.value && locationControl.value
+      ? mapRef.value.getBoundingClientRect().bottom -
+        locationControl.value.getBoundingClientRect().top
+      : 0;
+  const margin = both ? 76 : 30;
+  const sidebar = sidebarWidth();
+  const width = (mapRef.value?.clientWidth ?? 0) - sidebar;
+  const horizontal = both
+    ? Math.min(margin, Math.max(48, width * 0.14))
+    : margin;
+  const bottom = Math.min(controls + (both ? 64 : 30), height * 0.55);
+  return [
+    Math.min(margin, height * 0.22),
+    bottom,
+    sidebar + horizontal,
+    horizontal,
+  ];
+}
+
 function fitRoute() {
-  hasLocated.value = false;
   if (!map || (!markers.length && !polylines.length)) return;
-  map.setFitView([...markers, ...polylines], true, [20, 20, 40, 20]);
+  const fit = map.getFitZoomAndCenterByOverlays(
+    [...markers, ...polylines],
+    fitPadding(map.getSize().getHeight(), false),
+    17,
+  );
+  if (!fit) return;
+  const [zoom, center] = fit;
+  viewMode.value = "overview";
+  goToView(
+    { center: [center.getLng(), center.getLat()], zoom },
+    hasDrawn ? 400 : 0,
+  );
   hasDrawn = true;
+}
+
+function selectView(mode: ViewMode) {
+  if (!map) return;
+  stopLocating();
+  if (mode === "follow" || mode === "both") {
+    chooseFollow(mode === "both");
+    return;
+  }
+  if (mode === "overview") {
+    if (!trackedBus.value && viewMode.value !== "overview")
+      localView = currentView(map);
+    fitRoute();
+    return;
+  }
+  if (viewMode.value === "manual") localView = currentView(map);
+  viewMode.value = "local";
+  const station = selectedStation.value?.LatLng;
+  const point = userPosition.value;
+  const fallback = currentView(map);
+  goToView(
+    localView ??
+      focusedView(
+        point
+          ? [point.lng, point.lat]
+          : station
+            ? [station.longitude, station.latitude]
+            : fallback.center,
+        16,
+      ),
+  );
+}
+
+// 取景用的折线不挂载到地图，车辆动画期间复用同一份区间数据。
+const routeExtent = computed(() => {
+  const bus = trackedBus.value?.bus;
+  const stop = selectedStation.value;
+  if (!mapReady.value || !bus || !stop) return;
+  const points = routeBetween(
+    bus.LatLng,
+    bus.nextSort,
+    stop,
+    stations.value,
+    routePaths.value,
+  );
+  if (points.length < 2) return;
+  return new window.AMap.Polyline({
+    path: points.map((p) => new window.AMap.LngLat(p.longitude, p.latitude)),
+  });
+});
+
+const preferBoth = ref(true);
+function followView(zoomLevel = 16): View | undefined {
+  const target = trackedBus.value?.bus;
+  if (!map || !target) return;
+  const entry = busMarkers.get(target.BusId);
+  const pos = entry?.position ?? target.LatLng;
+  if (viewMode.value === "both" && userMarker && entry) {
+    const stop = stationMarkerRefs.find(
+      ({ station }) => station.Station_Id === selectedStation.value?.Station_Id,
+    );
+    const points: (AMap.Marker | AMap.Polyline)[] = [entry.marker, userMarker];
+    if (stop) points.push(stop.marker);
+    if (routeExtent.value) points.push(routeExtent.value);
+    const fit = map.getFitZoomAndCenterByOverlays(
+      points,
+      fitPadding(map.getSize().getHeight(), true),
+      17,
+    );
+    if (!fit) return;
+    const [zoom, center] = fit;
+    return {
+      zoom: Math.min(17, zoom),
+      center: [center.getLng(), center.getLat()],
+    };
+  }
+  return focusedView([pos.longitude, pos.latitude], zoomLevel);
+}
+function syncFollow() {
+  if (!map || moving || pinch || !["follow", "both"].includes(viewMode.value))
+    return;
+  const target = followView(map.getZoom());
+  if (!target) return;
+  if (
+    viewMode.value === "both" &&
+    (target.zoom < map.getZoom() - 0.06 || target.zoom > map.getZoom() + 0.5)
+  ) {
+    map.setZoomAndCenter(target.zoom, target.center, true);
+  } else map.setCenter(target.center, true);
+}
+function followBus(initial = false) {
+  if (!trackedBus.value) return;
+  stopLocating();
+  viewMode.value = preferBoth.value && userPosition.value ? "both" : "follow";
+  const zoom = !initial && map && map.getZoom() >= 15 ? map.getZoom() : 16;
+  const target = followView(zoom);
+  if (target) goToView(target);
+}
+function chooseFollow(both: boolean) {
+  preferBoth.value = both;
+  if (both && !userPosition.value) {
+    locateUser(true);
+    return;
+  }
+  followBus();
+}
+
+function clearVehicles() {
+  for (const entry of busMarkers.values()) {
+    entry.stop();
+    map?.remove(entry.marker);
+  }
+  busMarkers.clear();
 }
 
 function updateBusMarkers() {
   if (!map) return;
-  const m = map;
-  busMarkers.forEach((mk) => m.remove(mk));
-  busMarkers = [];
-
-  const target = trackedBus.value;
-  if (target) {
-    const icon = getBusMarkerContent();
-    icon.className += " rounded-full ring-4 ring-blue-600 bg-white";
-    const marker = new window.AMap.Marker({
-      position: [target.bus.LatLng.longitude, target.bus.LatLng.latitude],
-      angle: vehicleAngle(target.bus.LatLng, routePaths.value),
-      content: icon,
-      anchor: "center",
-      zIndex: 350,
-    });
-    marker.on("click", () => {
-      const bus = buses.value.find((b) => b.BusId === target.bus.BusId);
-      if (bus) trackBus(bus);
-    });
-    m.add(marker);
-    busMarkers.push(marker);
+  const active = trackedBus.value?.bus;
+  const list = new Map(buses.value.map((b) => [b.BusId, b]));
+  if (active) list.set(active.BusId, active);
+  for (const [id, entry] of busMarkers) {
+    if (list.has(id)) continue;
+    entry.stop();
+    map.remove(entry.marker);
+    busMarkers.delete(id);
   }
-  buses.value.forEach((bus) => {
-    if (!bus.LatLng || bus.BusId === target?.bus.BusId) return;
-    const marker = new window.AMap.Marker({
-      position: [bus.LatLng.longitude, bus.LatLng.latitude],
-      angle: vehicleAngle(bus.LatLng, routePaths.value),
-      content: getBusMarkerContent(),
-      anchor: "center",
-      zIndex: 99,
-      extData: bus.BusId,
-      clickable: true,
+  for (const [id, bus] of list) {
+    const selected = id === active?.BusId;
+    let entry = busMarkers.get(id);
+    const end = bus.LatLng;
+    const angle = vehicleAngle(end, routePaths.value);
+    if (!entry) {
+      const marker = new window.AMap.Marker({
+        position: [end.longitude, end.latitude],
+        angle,
+        content: getBusMarkerContent(),
+        anchor: "center",
+        zIndex: 110,
+      });
+      entry = {
+        marker,
+        bus,
+        angle,
+        destinationAngle: angle,
+        position: end,
+        stop: () => {},
+      };
+      busMarkers.set(id, entry);
+      marker.on("click", () => {
+        const current = busMarkers.get(id);
+        if (current) trackBus(current.bus);
+      });
+      map.add(marker);
+    }
+    const { marker } = entry;
+    const icon = marker.getContent() as HTMLElement;
+    icon.classList.toggle("tracking-bus", selected);
+    marker.setzIndex(selected ? 350 : 110);
+    if (entry.bus.LatLng === end && entry.destinationAngle === angle) {
+      entry.bus = bus;
+      continue;
+    }
+    entry.destinationAngle = angle;
+    entry.stop();
+    const previous = entry.bus;
+    entry.bus = bus;
+    const path =
+      bus.gpsTimestamp > previous.gpsTimestamp &&
+      bus.gpsTimestamp - previous.gpsTimestamp < 30000
+        ? vehicleMotion(entry.position, end, routePaths.value, entry.angle)
+        : undefined;
+    const startAngle = entry.angle;
+    const change = turn(startAngle, angle);
+    entry.stop = animate(path ? 1800 : change ? 300 : 0, (t) => {
+      const frame = path?.(t);
+      const pos = frame?.position ?? end;
+      entry.position = pos;
+      entry.angle = frame?.angle ?? startAngle + change * t;
+      marker.setPosition([pos.longitude, pos.latitude]);
+      marker.setAngle(entry.angle);
+      if (trackedBus.value?.bus.BusId === id) syncFollow();
     });
-    marker.on("click", () => trackBus(bus));
-    m.add(marker);
-    busMarkers.push(marker);
-  });
+  }
+  syncFollow();
 }
 
 // --- Interactions ---
 
 function onStationClick(station: StationInfo) {
   stopLocating();
-  hasLocated.value = false;
   showStationList.value = false;
   router.replace({ query: { ...route.query, station: station.Station_Id } });
-  if (!trackedBus.value)
-    map?.setCenter([station.LatLng.longitude, station.LatLng.latitude], true);
+  if (!trackedBus.value && map) {
+    viewMode.value = "local";
+    goToView(
+      focusedView(
+        [station.LatLng.longitude, station.LatLng.latitude],
+        Math.max(15, map.getZoom()),
+      ),
+      300,
+    );
+  }
 }
 
 const locateHint = ref("");
@@ -908,20 +1277,23 @@ watch(geo.error, (error) => {
   );
 });
 
+let locateBoth = false;
 function centerOnUser(pos: { lng: number; lat: number }) {
   if (!map) return;
   stopLocating();
-  map.setZoomAndCenter(16, [pos.lng, pos.lat], true);
-  hasLocated.value = true;
-}
-
-function locateUser() {
-  cancelTracking();
-  locateHint.value = "";
-  if (hasLocated.value) {
-    fitRoute();
+  if (locateBoth && trackedBus.value) {
+    followBus();
     return;
   }
+  const zoom =
+    viewMode.value === "overview" && !trackedBus.value ? 16 : map.getZoom();
+  viewMode.value = trackedBus.value ? "manual" : "local";
+  goToView(focusedView([pos.lng, pos.lat], zoom));
+}
+
+function locateUser(both = false) {
+  locateBoth = both;
+  locateHint.value = "";
   if (map && userPosition.value) {
     centerOnUser(userPosition.value);
     return;
@@ -941,29 +1313,62 @@ function goBack() {
   router.push("/");
 }
 
+const switchingDirection = ref(false);
 async function switchDirection() {
-  if (!currentLine.value) return;
-  const newType =
-    currentLine.value.Line_Type === LineType.DOWN ? LineType.UP : LineType.DOWN;
-  const lines = await getLineList({
-    Line_Id: currentLine.value.Line_Id,
-    Line_Type: newType,
-  });
-  if (lines.length > 0) {
+  const line = currentLine.value;
+  if (!line || switchingDirection.value) return;
+  const id = line.Line_Id;
+  const type = line.Line_Type === LineType.DOWN ? LineType.UP : LineType.DOWN;
+  const origin = route.path;
+  switchingDirection.value = true;
+  try {
+    const lines = await queryClient.fetchQuery({
+      queryKey: ["lineInfo", id, type],
+      staleTime: lineOptions.staleTime,
+      queryFn: ({ signal }) =>
+        getLineList({ Line_Id: id, Line_Type: type }, signal),
+    });
+    if (!lines.length) {
+      showLocateError("暂无反向线路");
+      return;
+    }
+    const [stops] = await Promise.all([
+      queryClient.fetchQuery({
+        queryKey: ["stations", id, type],
+        staleTime: lineOptions.staleTime,
+        queryFn: ({ signal }) => getListByLine(id, type, signal),
+      }),
+      queryClient.prefetchQuery({
+        queryKey: ["gps", id, type],
+        staleTime: lineOptions.staleTime,
+        queryFn: ({ signal }) => getLineGPSList(id, type, signal),
+      }),
+    ]);
+    if (!mapRef.value || route.path !== origin) return;
+    const matches = stops.filter(
+      (s) => s.Station_Name === selectedStation.value?.Station_Name,
+    );
     showStationList.value = false;
     showSchedule.value = false;
-    hasLocated.value = false;
-    router.replace({
+    await router.replace({
       name: "map",
-      params: { lineId: lines[0].Line_Id, lineType: lines[0].Line_Type },
+      query: matches.length === 1 ? { station: matches[0].Station_Id } : {},
+      params: { lineId: id, lineType: type },
     });
+  } catch {
+    showLocateError("换向失败，请重试");
+  } finally {
+    switchingDirection.value = false;
   }
 }
 </script>
 
 <template>
-  <div class="min-w-0 flex-1 flex flex-col">
-    <header class="bg-white shadow-sm z-40 flex-shrink-0">
+  <div class="relative min-w-0 min-h-0 flex-1 flex flex-col">
+    <header
+      ref="routeHeader"
+      class="bg-white shadow-sm z-40 flex-shrink-0 md:relative md:ml-5 md:mt-5 md:w-96 md:rounded-2xl md:shadow-lg"
+    >
       <div class="px-4 py-3 flex items-center gap-3">
         <button
           class="p-2 -ml-2 active:bg-gray-100 rounded-full"
@@ -1014,26 +1419,38 @@ async function switchDirection() {
         <button
           v-show="currentLine"
           class="px-3 py-1.5 bg-blue-50 text-blue-500 rounded-full text-sm font-medium active:bg-blue-100"
+          :disabled="switchingDirection"
           @click="switchDirection"
         >
-          {{ currentLine?.Line_Type === LineType.DOWN ? "上行" : "下行" }}
+          {{
+            switchingDirection
+              ? "换向中…"
+              : currentLine?.Line_Type === LineType.DOWN
+                ? "上行"
+                : "下行"
+          }}
         </button>
       </div>
     </header>
 
     <!-- 地图 -->
-    <div class="flex-1 min-h-0 relative">
-      <div ref="mapRef" class="w-full h-full"></div>
-      <button
-        v-if="trackedBus"
-        class="absolute z-20 top-3 left-1/2 -translate-x-1/2 rounded-full bg-white px-4 py-2 shadow text-blue-700 text-sm whitespace-nowrap"
-        @click="cancelTracking"
-      >
-        取消车辆定位
-      </button>
+    <div
+      class="flex-1 min-h-0 relative md:absolute md:inset-0"
+      :class="{ 'show-station-names': showNames }"
+    >
       <div
-        v-else-if="mapIssue || !mapReady"
-        class="absolute z-20 top-3 left-1/2 -translate-x-1/2 rounded-full bg-white px-4 py-2 shadow text-sm whitespace-nowrap"
+        ref="mapRef"
+        class="w-full h-full"
+        @wheel.capture.passive="onManualZoom"
+        @touchstart.capture.passive="startPinch"
+        @touchmove.capture.passive="movePinch"
+        @touchend.capture.passive="endPinch"
+        @touchcancel.capture.passive="endPinch"
+        @dblclick.capture="onManualZoom"
+      ></div>
+      <div
+        v-if="mapIssue || !mapReady"
+        class="absolute z-20 top-3 md:left-[calc(50%+12rem)] left-1/2 -translate-x-1/2 rounded-full bg-white px-4 py-2 shadow text-sm whitespace-nowrap"
         role="status"
       >
         {{ mapIssue?.message ?? "正在加载地图…" }}
@@ -1045,19 +1462,41 @@ async function switchDirection() {
           重试
         </button>
       </div>
-
-      <!-- 定位按钮 -->
+    </div>
+    <div class="relative shrink-0 z-20 md:contents">
+      <div
+        role="group"
+        aria-label="地图视角"
+        :class="{ 'md:hidden': showStationList || showSchedule }"
+        class="absolute bottom-full mb-5 left-4 md:relative md:order-last md:bottom-auto md:left-auto md:ml-5 md:mt-3 md:mb-0 md:w-96 md:h-11 md:rounded-xl md:z-20 flex h-12 rounded-full bg-white p-1 shadow-md text-sm"
+      >
+        <button
+          v-for="mode in viewOptions"
+          :key="mode"
+          type="button"
+          class="rounded-full px-3 md:flex-1 md:rounded-lg md:cursor-pointer md:hover:bg-blue-50 md:aria-pressed:hover:bg-blue-600"
+          :class="
+            viewMode === mode ? 'bg-blue-600 text-white' : 'text-gray-700'
+          "
+          :aria-pressed="viewMode === mode"
+          :disabled="!mapReady"
+          @click="selectView(mode)"
+        >
+          {{ viewLabels[mode] }}
+        </button>
+      </div>
       <span
         v-if="waitingForLocation || locateHint"
         role="status"
-        class="absolute bottom-5 right-18 left-3 z-20 ml-auto w-fit rounded-xl bg-white px-3 py-2 text-sm text-gray-700 shadow"
+        class="absolute bottom-full mb-19 right-4 md:bottom-0 md:right-5 left-3 md:left-[26rem] z-20 ml-auto w-fit rounded-xl bg-white px-3 py-2 text-sm text-gray-700 shadow"
         >{{ waitingForLocation ? "正在定位…" : locateHint }}</span
       >
       <button
-        :aria-label="hasLocated ? '返回线路' : '定位到我的位置'"
+        ref="locationControl"
+        aria-label="定位到我的位置"
         :disabled="waitingForLocation || mapFailed"
-        class="absolute bottom-4 right-4 w-12 h-12 bg-white rounded-full shadow-lg flex items-center justify-center z-20 active:bg-gray-100"
-        @click="locateUser"
+        class="absolute bottom-full mb-5 right-4 md:bottom-0 md:right-5 md:z-20 w-12 h-12 bg-white rounded-full shadow-lg flex items-center justify-center z-20 active:bg-gray-100"
+        @click="locateUser()"
       >
         <svg
           class="w-6 h-6 text-blue-500"
@@ -1079,39 +1518,79 @@ async function switchDirection() {
           />
         </svg>
       </button>
-    </div>
+      <section
+        aria-label="到站信息"
+        :class="{ 'md:hidden': showStationList || showSchedule }"
+        class="arrival-panel flow-root bg-white shadow-lg md:relative md:ml-5 md:mt-3 md:w-96 md:z-20 md:shrink-0 md:rounded-2xl md:shadow-lg"
+      >
+        <div class="flex h-10 items-center gap-2 mx-4 mt-2 mb-1">
+          <h2 class="truncate font-medium text-gray-800">
+            {{
+              selectedStation?.Station_Name ??
+              (stations.length
+                ? "请选择站点"
+                : stationsQuery.isLoading.value
+                  ? "正在加载站点…"
+                  : "暂无站点")
+            }}
+          </h2>
+          <span v-if="stations.length" class="shrink-0 text-xs text-gray-500">
+            {{
+              selectedStation
+                ? "第" + selectedStation.Sort + "站"
+                : "共" + stations.length + "站"
+            }}
+          </span>
+          <button
+            v-if="selectedBusForInfo"
+            type="button"
+            class="ml-auto shrink-0 h-full text-sm font-medium text-blue-600"
+            @click="cancelTracking"
+          >
+            取消车辆定位
+          </button>
+        </div>
 
-    <Drawer v-model:open="busDrawerOpen" :modal="false">
-      <DrawerContent class="data-[vaul-drawer-direction=bottom]:max-h-[55dvh]">
-        <div
-          ref="busDetails"
-          class="min-h-0 overflow-y-auto px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))]"
-        >
-          <DrawerHeader class="flex-row items-center gap-2 px-0 py-2.5">
-            <DrawerTitle>{{
-              selectedBusForInfo?.plateNo || "公交车信息"
-            }}</DrawerTitle>
-            <DrawerDescription
-              class="flex flex-1 items-center justify-between gap-1 text-xs text-gray-500 tabular-nums"
-            >
-              <span>编号 {{ selectedBusForInfo?.BusNo || "—" }}</span>
-              <span v-if="selectedBusForInfo" title="GPS 时间（北京时间）"
-                >GPS {{ gpsTime.format(selectedBusForInfo.gpsTimestamp) }}</span
-              >
-            </DrawerDescription>
-          </DrawerHeader>
-          <p v-if="mapIssue" role="status" class="mb-2 text-xs text-orange-700">
-            {{ mapIssue.message }}
-            <button class="ml-2 text-blue-700" @click="mapIssue.retry()">
-              重试
-            </button>
-          </p>
+        <div class="arrival-content h-24 mx-4 mb-3 text-sm tabular-nums">
           <div
             v-if="selectedBusForInfo"
-            class="grid grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-3 gap-y-3 rounded-xl bg-gray-50 px-3 py-2.5 text-sm text-gray-800 tabular-nums"
+            class="h-full rounded-xl bg-gray-50 px-3 py-2 grid grid-cols-[auto_minmax(0,1fr)_auto_auto] grid-rows-3 items-center gap-x-2"
+            @touchstart.passive="
+              swipeStart =
+                $event.touches.length === 1 ? $event.touches[0] : undefined
+            "
+            @touchend="swipeBus"
+            @touchcancel="swipeStart = undefined"
           >
+            <div
+              class="col-span-4 flex items-center gap-2 text-xs text-gray-500"
+            >
+              <strong class="text-sm text-gray-900">{{
+                selectedBusForInfo.plateNo || "暂无车牌"
+              }}</strong>
+              <span class="truncate"
+                >编号 {{ selectedBusForInfo.BusNo || "—" }}</span
+              >
+              <span
+                class="ml-auto flex shrink-0 items-center gap-1 font-mono tabular-nums"
+                :class="{ 'text-orange-600': gpsAge > 30 }"
+              >
+                <span
+                  >GPS
+                  {{ gpsTime.format(selectedBusForInfo.gpsTimestamp) }}</span
+                >
+                <span
+                  ><span class="inline-block w-[3ch] text-right">{{
+                    gpsAge
+                  }}</span
+                  >秒前</span
+                >
+              </span>
+            </div>
             <span class="text-xs text-gray-500">下一站</span>
-            <span class="font-medium">{{ selectedBusNextStationName }}</span>
+            <span class="truncate font-medium">{{
+              selectedBusNextStationName
+            }}</span>
             <span class="text-right">{{
               selectedBusForInfo.nextDistance === null
                 ? "—"
@@ -1122,363 +1601,427 @@ async function switchDirection() {
                 ? "—"
                 : Math.ceil(selectedBusForInfo.nextEta / 60) + " 分钟"
             }}</span>
-            <span class="text-xs text-gray-500">所选站</span>
-            <span class="font-medium">{{
-              selectedStation?.Station_Name ?? "未选择"
-            }}</span>
-            <span class="text-right">{{
-              selectedBusRemainingStations === null
-                ? "—"
-                : selectedBusRemainingStations + " 站"
-            }}</span>
-            <span class="text-right font-semibold text-orange-600">{{
-              selectedBusArrivalTime === null
-                ? "—"
-                : "约 " + selectedBusArrivalTime + " 分钟"
-            }}</span>
-          </div>
-        </div>
-      </DrawerContent>
-    </Drawer>
-
-    <!-- 车辆详情通过 Portal 渲染，地图下方按抽屉实际高度留出空间。 -->
-    <div
-      v-if="trackedBus"
-      class="shrink-0"
-      :style="{ height: busDrawerHeight + 'px' }"
-    ></div>
-    <div v-else class="flex-shrink-0 bg-white shadow-lg z-20">
-      <!-- 到站信息 -->
-      <div v-if="selectedStation" class="p-4">
-        <div class="mb-1">
-          <div class="font-medium text-gray-800">
-            {{ selectedStation.Station_Name }}
-          </div>
-        </div>
-        <div class="text-xs text-gray-400 mb-3">
-          第{{ selectedStation.Sort }}站
-        </div>
-
-        <div
-          v-if="selectedStationBuses.length > 0"
-          :key="selectedStation.Station_Id"
-          class="grid grid-flow-col auto-cols-[calc((100%_-_1rem)/3)] gap-2 overflow-x-auto snap-x snap-mandatory overscroll-x-contain"
-        >
-          <div
-            v-for="item in selectedStationBuses"
-            :key="item.bus.BusId"
-            class="snap-start min-w-0 bg-gray-50 rounded-xl px-2 py-3 cursor-pointer active:bg-gray-100"
-            @click="trackBus(item.bus)"
-          >
-            <div class="text-sm font-medium text-gray-800 truncate">
-              {{ item.bus.BusNo || item.bus.BusId }}
-            </div>
-            <div class="text-xs text-gray-500 truncate">
-              {{ item.bus.plateNo || "暂无车牌" }}
-            </div>
-            <div
-              class="mt-2 flex flex-wrap items-center justify-between gap-x-1"
+            <template v-if="selectedStation">
+              <span class="text-xs text-gray-500">所选站</span>
+              <span class="truncate font-medium">{{
+                selectedStation.Station_Name
+              }}</span>
+              <span class="text-right">{{
+                selectedBusRemainingStations === null
+                  ? "—"
+                  : selectedBusRemainingStations + " 站"
+              }}</span>
+              <span class="text-right font-semibold text-orange-600">{{
+                selectedBusArrivalTime === null
+                  ? "—"
+                  : "约 " + selectedBusArrivalTime + " 分钟"
+              }}</span>
+            </template>
+            <span v-else class="col-span-4 text-xs text-gray-500"
+              >选择站点后可查看这辆车的预计到站时间</span
             >
-              <div class="text-xs text-gray-500 whitespace-nowrap">
-                {{ remainingStops(item.bus) }}站
-              </div>
-              <div
-                class="text-base font-bold text-orange-500 whitespace-nowrap"
-              >
-                {{ item.estimated ? "约" : "" }}{{ item.time }}分钟
-              </div>
-            </div>
           </div>
-        </div>
-        <div v-else class="text-center text-gray-400 py-3 text-sm">
-          {{
-            realtimeError?.message ??
-            (routeQuery.isLoading.value || busQuery.isLoading.value
-              ? "正在查询实时车辆…"
-              : "暂无到站预测")
-          }}
-        </div>
-      </div>
-      <p v-else class="px-4 py-3 text-center text-sm text-gray-500">
-        {{
-          stations.length
-            ? "点选地图或列表中的站点查看到站时间"
-            : stationsQuery.isLoading.value
-              ? "正在加载站点…"
-              : "暂无站点"
-        }}
-      </p>
-
-      <!-- 操作按钮 -->
-      <div class="flex border-t border-gray-100">
-        <button
-          :disabled="!stations.length"
-          class="flex-1 py-3 flex items-center justify-center gap-1.5 text-sm text-gray-600 active:bg-gray-50"
-          @click="
-            stationFilter = '';
-            showStationList = true;
-          "
-        >
-          <svg
-            class="w-4 h-4"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
+          <div
+            v-show="!selectedBusForInfo && selectedStationBuses.length"
+            :key="selectedStation?.Station_Id"
+            class="h-full grid grid-flow-col auto-cols-[calc((100%_-_1rem)/3)] gap-2 overflow-x-auto snap-x snap-mandatory overscroll-x-contain"
           >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"
-            />
-          </svg>
-          全部站点
-        </button>
-        <div class="w-px bg-gray-100"></div>
-        <button
-          :disabled="!currentLine"
-          class="flex-1 py-3 flex items-center justify-center gap-1.5 text-sm text-gray-600 active:bg-gray-50"
-          @click="showSchedule = true"
-        >
-          <svg
-            class="w-4 h-4"
-            fill="none"
-            stroke="currentColor"
-            viewBox="0 0 24 24"
+            <button
+              v-for="item in selectedStationBuses"
+              :key="item.bus.BusId"
+              type="button"
+              class="@container snap-start min-w-0 bg-gray-50 rounded-xl px-2 text-left active:bg-gray-100"
+              @click="trackBus(item.bus)"
+            >
+              <span class="block font-medium text-gray-800 truncate">{{
+                item.bus.BusNo || item.bus.BusId
+              }}</span>
+              <span class="block text-xs text-gray-500 truncate">{{
+                item.bus.plateNo || "暂无车牌"
+              }}</span>
+              <span
+                class="mt-1 flex flex-wrap items-center justify-between gap-x-1 whitespace-nowrap @max-[6rem]:flex-col @max-[6rem]:items-start"
+              >
+                <span class="text-xs text-gray-500"
+                  >{{ remainingStops(item.bus) }}站</span
+                >
+                <span class="font-bold text-orange-500 sm:text-base"
+                  >{{ item.estimated ? "约" : "" }}{{ item.time }}分钟</span
+                >
+              </span>
+            </button>
+          </div>
+          <p
+            v-if="!selectedBusForInfo && !selectedStationBuses.length"
+            class="h-full flex items-center justify-center rounded-xl bg-gray-50 px-2 text-center text-gray-500"
           >
-            <path
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              stroke-width="2"
-              d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
-            />
-          </svg>
-          发车时刻表
-        </button>
-      </div>
+            {{
+              !selectedStation
+                ? stations.length
+                  ? "点选地图或列表中的站点查看到站时间"
+                  : stationsQuery.isLoading.value
+                    ? "正在查询线路…"
+                    : "暂时无法显示到站时间"
+                : (realtimeError?.message ??
+                  (routeQuery.isLoading.value || busQuery.isLoading.value
+                    ? "正在查询实时车辆…"
+                    : "暂无到站预测"))
+            }}
+          </p>
+        </div>
+        <!-- 操作按钮 -->
+        <div class="flex border-t border-gray-100">
+          <button
+            :disabled="!stations.length"
+            class="flex-1 py-3 flex items-center justify-center gap-1.5 text-sm text-gray-600 active:bg-gray-50"
+            @click="
+              stationFilter = '';
+              showStationList = true;
+            "
+          >
+            <svg
+              class="w-4 h-4"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M17.657 16.657L13.414 20.9a1.998 1.998 0 01-2.827 0l-4.244-4.243a8 8 0 1111.314 0z"
+              />
+            </svg>
+            全部站点
+          </button>
+          <div class="w-px bg-gray-100"></div>
+          <button
+            :disabled="!currentLine"
+            class="flex-1 py-3 flex items-center justify-center gap-1.5 text-sm text-gray-600 active:bg-gray-50"
+            @click="showSchedule = true"
+          >
+            <svg
+              class="w-4 h-4"
+              fill="none"
+              stroke="currentColor"
+              viewBox="0 0 24 24"
+            >
+              <path
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                stroke-width="2"
+                d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z"
+              />
+            </svg>
+            发车时刻表
+          </button>
+        </div>
+      </section>
     </div>
 
-    <!-- 全部站点 Drawer -->
-    <Drawer v-model:open="showStationList">
-      <DrawerContent @close-auto-focus.prevent>
-        <DrawerHeader>
-          <DrawerTitle>全部站点</DrawerTitle>
-          <p class="text-xs text-gray-500">
-            共 {{ stations.length }} 站
-            <span v-if="detail && Number(detail.distance) > 0">
-              全程 {{ (Number(detail.distance) / 1000).toFixed(1) }} 公里
-            </span>
-          </p>
-          <input
-            v-model="stationFilter"
-            placeholder="输入站名或站序"
-            class="w-full rounded-xl bg-gray-100 px-4 py-3 text-sm outline-blue-500"
-          />
-          <p v-if="!visibleStations.length" class="text-gray-500 text-sm">
-            没有匹配的站点
-          </p>
-        </DrawerHeader>
+    <MapPanel v-model:open="showStationList" title="全部站点">
+      <template #header>
+        <p class="text-xs text-gray-500">
+          共 {{ stations.length }} 站
+          <span v-if="detail && Number(detail.distance) > 0">
+            全程 {{ (Number(detail.distance) / 1000).toFixed(1) }} 公里
+          </span>
+        </p>
+        <input
+          v-model="stationFilter"
+          placeholder="输入站名或站序"
+          class="w-full rounded-xl bg-gray-100 px-4 py-3 text-sm outline-blue-500"
+        />
+        <p v-if="!visibleStations.length" class="text-gray-500 text-sm">
+          没有匹配的站点
+        </p>
+      </template>
+      <div
+        ref="stationListEl"
+        class="overflow-y-auto px-4 pb-6 max-h-[60dvh] md:max-h-none md:min-h-0 md:flex-1 md:overscroll-contain"
+      >
         <div
-          ref="stationListEl"
-          class="overflow-y-auto px-4 pb-6 max-h-[60dvh]"
+          v-for="station in visibleStations"
+          :key="station.Station_Id"
+          :data-station-id="station.Station_Id"
+          class="flex items-center gap-3 py-3 border-b border-gray-50"
+          :class="{
+            'bg-orange-50 -mx-4 px-4':
+              selectedStation?.Station_Id === station.Station_Id,
+          }"
+          @click="onStationClick(station)"
         >
           <div
-            v-for="station in visibleStations"
-            :key="station.Station_Id"
-            :data-station-id="station.Station_Id"
-            class="flex items-center gap-3 py-3 border-b border-gray-50"
-            :class="{
-              'bg-orange-50 -mx-4 px-4':
-                selectedStation?.Station_Id === station.Station_Id,
-            }"
-            @click="onStationClick(station)"
+            class="w-6 h-6 rounded-full flex items-center justify-center text-xs flex-shrink-0"
+            :class="
+              selectedStation?.Station_Id === station.Station_Id
+                ? 'bg-orange-500 text-white'
+                : station.Sort === 1 || station.Sort === stations.length
+                  ? 'bg-blue-500 text-white'
+                  : 'border-2 border-blue-400 text-blue-500'
+            "
+          >
+            {{ station.Sort }}
+          </div>
+          <div class="flex-1 min-w-0">
+            <div class="text-sm text-gray-800 truncate">
+              {{ station.Station_Name }}
+            </div>
+            <div
+              v-if="sections[station.Sort]"
+              class="text-xs text-gray-500 mt-1"
+            >
+              <span v-if="Number(sections[station.Sort].preStationDistance) > 0"
+                >距上站
+                {{
+                  Math.round(Number(sections[station.Sort].preStationDistance))
+                }}
+                米
+              </span>
+              <span v-if="Number(sections[station.Sort].preStationEta) > 0"
+                >约
+                {{
+                  Math.ceil(Number(sections[station.Sort].preStationEta) / 60)
+                }}
+                分钟
+              </span>
+              <span
+                :style="{
+                  color:
+                    trafficColors[sections[station.Sort].trafficSpeed ?? ''],
+                }"
+                >{{ sections[station.Sort].trafficSpeed }}</span
+              >
+            </div>
+          </div>
+          <div
+            class="flex flex-wrap justify-end max-w-[55%] items-center gap-1.5"
           >
             <div
-              class="w-6 h-6 rounded-full flex items-center justify-center text-xs flex-shrink-0"
-              :class="
-                selectedStation?.Station_Id === station.Station_Id
-                  ? 'bg-orange-500 text-white'
-                  : station.Sort === 1 || station.Sort === stations.length
-                    ? 'bg-blue-500 text-white'
-                    : 'border-2 border-blue-400 text-blue-500'
+              v-for="bus in buses.filter((b) => b.nextSort === station.Sort)"
+              :key="bus.BusId"
+              class="flex flex-col items-center gap-1 cursor-pointer"
+              @click.stop="
+                showStationList = false;
+                trackBus(bus);
               "
             >
-              {{ station.Sort }}
-            </div>
-            <div class="flex-1 min-w-0">
-              <div class="text-sm text-gray-800 truncate">
-                {{ station.Station_Name }}
-              </div>
               <div
-                v-if="sections[station.Sort]"
-                class="text-xs text-gray-500 mt-1"
+                class="bg-orange-100 w-10 h-6 rounded-full flex items-center justify-center"
               >
-                <span
-                  v-if="Number(sections[station.Sort].preStationDistance) > 0"
-                  >距上站
-                  {{
-                    Math.round(
-                      Number(sections[station.Sort].preStationDistance),
-                    )
-                  }}
-                  米
-                </span>
-                <span v-if="Number(sections[station.Sort].preStationEta) > 0"
-                  >约
-                  {{
-                    Math.ceil(Number(sections[station.Sort].preStationEta) / 60)
-                  }}
-                  分钟
-                </span>
-                <span
-                  :style="{
-                    color:
-                      trafficColors[sections[station.Sort].trafficSpeed ?? ''],
-                  }"
-                  >{{ sections[station.Sort].trafficSpeed }}</span
-                >
+                <img :src="busIconUrl" alt="" class="w-8 h-4 object-contain" />
               </div>
-            </div>
-            <div
-              class="flex flex-wrap justify-end max-w-[55%] items-center gap-1.5"
-            >
+              <span class="text-xs font-medium text-gray-800">{{
+                bus.plateNo || bus.BusNo || "暂无车牌"
+              }}</span>
               <div
-                v-for="bus in buses.filter((b) => b.nextSort === station.Sort)"
-                :key="bus.BusId"
-                class="flex flex-col items-center gap-1 cursor-pointer"
-                @click.stop="
-                  showStationList = false;
-                  trackBus(bus);
-                "
+                class="text-[10px] leading-none text-orange-600 whitespace-nowrap"
               >
-                <div
-                  class="bg-orange-100 w-10 h-6 rounded-full flex items-center justify-center"
-                >
-                  <img
-                    :src="busIconUrl"
-                    alt=""
-                    class="w-8 h-4 object-contain"
-                  />
-                </div>
-                <span class="text-xs font-medium text-gray-800">{{
-                  bus.plateNo || bus.BusNo || "暂无车牌"
-                }}</span>
-                <div
-                  class="text-[10px] leading-none text-orange-600 whitespace-nowrap"
-                >
-                  开往本站
-                </div>
+                开往本站
               </div>
             </div>
           </div>
         </div>
-      </DrawerContent>
-    </Drawer>
+      </div>
+    </MapPanel>
 
-    <!-- 发车时刻表 Drawer -->
-    <Drawer v-model:open="showSchedule">
-      <DrawerContent @close-auto-focus.prevent>
-        <DrawerHeader>
-          <DrawerTitle>发车时刻表</DrawerTitle>
-          <p v-if="detail" class="text-xs text-gray-500">
-            首班 {{ detail.startTime }} 末班 {{ detail.endTime }}
-          </p>
-          <p
-            v-if="timetableQuery.data.value?.operator"
-            class="text-xs text-gray-500"
-          >
-            {{ timetableQuery.data.value.operator }}
-          </p>
-          <p v-if="locationMessage" role="status" class="text-sm text-blue-600">
-            {{ locationMessage }}
-          </p>
-          <p class="text-sm text-gray-500">
-            {{ currentLine?.Start_Station_Name }} →
-            {{ currentLine?.End_Station_Name }}
-          </p>
-          <p v-if="duration !== null" class="text-xs text-gray-500">
-            始发站发车 → 预计到达{{ selectedStation?.Station_Name }}（约
-            {{ duration }} 分钟）
-          </p>
-        </DrawerHeader>
-        <div
-          v-if="
-            !fullDay &&
-            (timetableQuery.isLoading.value || scheduleQuery.isLoading.value)
-          "
-          class="text-center py-8 text-sm text-gray-500"
+    <MapPanel v-model:open="showSchedule" title="发车时刻表">
+      <template #header>
+        <p v-if="detail" class="text-xs text-gray-500">
+          首班 {{ detail.startTime }} 末班 {{ detail.endTime }}
+        </p>
+        <p
+          v-if="timetableQuery.data.value?.operator"
+          class="text-xs text-gray-500"
         >
-          正在查询时刻表…
-        </div>
+          {{ timetableQuery.data.value.operator }}
+        </p>
+        <p v-if="locationMessage" role="status" class="text-sm text-blue-600">
+          {{ locationMessage }}
+        </p>
+        <p class="text-sm text-gray-500">
+          {{ currentLine?.Start_Station_Name }} →
+          {{ currentLine?.End_Station_Name }}
+        </p>
+        <p v-if="duration !== null" class="text-xs text-gray-500">
+          始发站发车 → 预计到达{{ selectedStation?.Station_Name }}（约
+          {{ duration }} 分钟）
+        </p>
+      </template>
+      <div
+        v-if="
+          !fullDay &&
+          (timetableQuery.isLoading.value || scheduleQuery.isLoading.value)
+        "
+        class="text-center py-8 text-sm text-gray-500"
+      >
+        正在查询时刻表…
+      </div>
+      <div
+        v-else-if="!schedule.length"
+        class="text-center py-8 text-sm text-gray-500"
+      >
+        {{
+          timetableQuery.isError.value || scheduleQuery.isError.value
+            ? "时刻表查询失败"
+            : "暂无发车数据"
+        }}
+      </div>
+      <template v-else>
+        <p v-if="!fullDay" class="text-center text-sm text-gray-500">
+          全天时刻表暂不可用，仅显示剩余班次
+        </p>
         <div
-          v-else-if="!schedule.length"
-          class="text-center py-8 text-sm text-gray-500"
+          ref="scheduleList"
+          class="relative overflow-y-auto px-4 pb-6 max-h-[60dvh] md:max-h-none md:min-h-0 md:flex-1 md:overscroll-contain"
         >
-          {{
-            timetableQuery.isError.value || scheduleQuery.isError.value
-              ? "时刻表查询失败"
-              : "暂无发车数据"
-          }}
-        </div>
-        <template v-else>
-          <p v-if="!fullDay" class="text-center text-sm text-gray-500">
-            全天时刻表暂不可用，仅显示剩余班次
-          </p>
           <div
-            ref="scheduleList"
-            class="relative overflow-y-auto px-4 pb-6 max-h-[60dvh]"
+            v-for="(item, index) in schedule"
+            :key="index + '-' + item.time"
+            :data-next="index === nextIndex ? '' : undefined"
+            class="flex items-center gap-3 py-3 px-2 border-b border-gray-100"
+            :class="
+              item.time < clock
+                ? 'text-gray-400'
+                : index === nextIndex
+                  ? 'text-blue-700 bg-blue-50'
+                  : 'text-gray-800'
+            "
           >
-            <div
-              v-for="(item, index) in schedule"
-              :key="index + '-' + item.time"
-              :data-next="index === nextIndex ? '' : undefined"
-              class="flex items-center gap-3 py-3 px-2 border-b border-gray-100"
-              :class="
-                item.time < clock
-                  ? 'text-gray-400'
-                  : index === nextIndex
-                    ? 'text-blue-700 bg-blue-50'
-                    : 'text-gray-800'
-              "
-            >
-              <div class="tabular-nums">
-                <div class="font-semibold">{{ item.time }}</div>
-                <div v-if="item.arrival" class="text-xs whitespace-nowrap">
-                  预计 {{ item.arrival }} 到站
-                </div>
-              </div>
-              <span
-                v-if="item.time < clock"
-                class="rounded bg-gray-100 text-xs px-2 py-1"
-                >发车时间已过</span
-              >
-              <span
-                v-else-if="index === nextIndex"
-                class="rounded bg-blue-100 text-xs px-2 py-1"
-                >{{ item.time === clock ? "当前班次" : "下一班" }}</span
-              >
-              <div v-if="item.plan" class="ml-auto text-right text-xs">
-                <button
-                  v-if="item.plate"
-                  :disabled="locating"
-                  class="font-medium py-1 text-blue-600 underline underline-offset-2"
-                  @click="
-                    locateScheduledBus(String(item.plan.BusId), item.plate)
-                  "
-                >
-                  {{ item.plate }}
-                </button>
-                <div>{{ item.plan.driverName }} {{ item.plan.BusId }}</div>
+            <div class="tabular-nums">
+              <div class="font-semibold">{{ item.time }}</div>
+              <div v-if="item.arrival" class="text-xs whitespace-nowrap">
+                预计 {{ item.arrival }} 到站
               </div>
             </div>
+            <span
+              v-if="item.time < clock"
+              class="rounded bg-gray-100 text-xs px-2 py-1"
+              >发车时间已过</span
+            >
+            <span
+              v-else-if="index === nextIndex"
+              class="rounded bg-blue-100 text-xs px-2 py-1"
+              >{{ item.time === clock ? "当前班次" : "下一班" }}</span
+            >
+            <div v-if="item.plan" class="ml-auto text-right text-xs">
+              <button
+                v-if="item.plate"
+                :disabled="locating"
+                class="font-medium py-1 text-blue-600 underline underline-offset-2"
+                @click="locateScheduledBus(String(item.plan.BusId), item.plate)"
+              >
+                {{ item.plate }}
+              </button>
+              <div>{{ item.plan.driverName }} {{ item.plan.BusId }}</div>
+            </div>
           </div>
-        </template>
-      </DrawerContent>
-    </Drawer>
+        </div>
+      </template>
+    </MapPanel>
   </div>
 </template>
 
+<style>
+.amap-container .vehicle-icon {
+  display: block;
+  width: 38px;
+  height: 19px;
+  max-width: none;
+  filter: drop-shadow(0 1px 2px #18283c66);
+}
+.amap-container .tracking-bus {
+  outline: 2px solid #2563eb;
+  border-radius: 5px;
+}
+.route-stop {
+  position: relative;
+  width: 12px;
+  height: 12px;
+  background: white;
+  border: 2px solid #3b82f6;
+  border-radius: 50%;
+  box-shadow: 0 1px 4px #0002;
+}
+.route-stop.selected {
+  width: 16px;
+  height: 16px;
+  background: #f97316;
+  border-color: white;
+}
+.route-stop.terminal {
+  width: 24px;
+  height: 24px;
+  color: white;
+  background: #3b82f6;
+  border-color: white;
+  text-align: center;
+  font: bold 10px/20px sans-serif;
+}
+.route-stop.terminal.selected {
+  background: #f97316;
+}
+.route-stop span {
+  display: none;
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  transform: translateX(-50%);
+  color: #1e3a5f;
+  font: 500 12px/20px sans-serif;
+  white-space: nowrap;
+  padding: 0 5px;
+  border-radius: 5px;
+  background: #fffe;
+  box-shadow: 0 1px 4px #0002;
+}
+.show-station-names .route-stop span {
+  display: block;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .route-stop.selected::before {
+    content: "";
+    position: absolute;
+    inset: -2px;
+    border-radius: 50%;
+    background: #fb923c;
+    animation: station-pulse 1.4s ease-out 3;
+  }
+}
+@keyframes station-pulse {
+  from {
+    opacity: 0.5;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(2.2);
+  }
+}
+</style>
 <style scoped>
+@media (min-width: 768px) and (max-height: 370px) {
+  [aria-label="地图视角"] {
+    position: absolute;
+    left: 26rem;
+    bottom: 1.25rem;
+    margin: 0;
+    width: 15rem;
+  }
+}
+
+@media (min-width: 640px) and (max-width: 767px) and (max-height: 480px) {
+  .arrival-panel {
+    display: grid;
+    grid-template-columns: 40% 60%;
+    align-items: center;
+  }
+  .arrival-content {
+    grid-area: 1 / 2 / 3 / 3;
+    margin: 0.5rem 1rem;
+  }
+}
+
 .slide-up-enter-active,
 .slide-up-leave-active {
   transition:

@@ -126,13 +126,17 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
 </script>
 
 <template>
-  <div class="flex-1 flex flex-col h-full">
+  <div
+    class="flex-1 flex flex-col h-full md:w-full md:max-w-4xl md:mx-auto md:px-6 md:py-8 md:gap-5"
+  >
     <!-- 固定顶部 -->
     <div class="sticky top-0 z-10 bg-gray-50">
-      <header class="bg-white px-4 pt-8 pb-4">
-        <h1 class="text-2xl font-bold text-gray-800 mb-4">常州公交</h1>
+      <header
+        class="bg-white px-4 pt-8 pb-4 md:flex md:items-center md:gap-7 md:p-6 md:rounded-2xl md:shadow-sm"
+      >
+        <h1 class="text-2xl font-bold text-gray-800 mb-4 md:mb-0">常州公交</h1>
 
-        <div class="flex gap-5 mb-3 text-sm font-medium">
+        <div class="flex gap-5 mb-3 md:mb-0 md:pt-1 text-sm font-medium">
           <button
             :class="
               mode === 'line'
@@ -154,11 +158,11 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
             查站点
           </button>
         </div>
-        <div class="relative">
+        <div class="relative md:flex-1">
           <input
             ref="searchInput"
             v-model="searchKeyword"
-            class="w-full h-11 px-4 pr-10 bg-gray-100 rounded-full text-sm outline-none focus:ring-2 focus:ring-blue-400"
+            class="w-full h-11 px-4 pr-10 bg-gray-100 rounded-full md:rounded-xl text-sm outline-none focus:ring-2 focus:ring-blue-400"
             :placeholder="mode === 'line' ? '搜索线路号' : '搜索站名'"
             @paste="
               (event) => {
@@ -193,7 +197,7 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
     </div>
 
     <!-- 可滚动内容 -->
-    <div class="flex-1 overflow-y-auto">
+    <div class="flex-1 overflow-y-auto md:rounded-2xl">
       <!-- 搜索结果 -->
 
       <div
@@ -202,7 +206,10 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
       >
         搜索中…
       </div>
-      <div v-else-if="showResults && mode === 'station'" class="px-4 text-sm">
+      <div
+        v-else-if="showResults && mode === 'station'"
+        class="px-4 text-sm md:px-6 md:bg-white md:rounded-2xl"
+      >
         <p v-if="stationQuery.isLoading.value" class="py-4 text-gray-500">
           正在查询站点…
         </p>
@@ -221,7 +228,7 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
           class="border-b border-gray-100"
         >
           <button
-            class="flex w-full items-center gap-3 py-4 text-left"
+            class="flex w-full items-center gap-3 py-4 text-left md:hover:bg-blue-50"
             @click="
               selected =
                 selected?.stationCode === stop.stationCode ? null : stop;
@@ -287,11 +294,11 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
           </div>
         </div>
       </div>
-      <div v-else-if="showResults">
+      <div v-else-if="showResults" class="md:grid md:grid-cols-2 md:gap-4">
         <div
           v-for="line in searchResults"
           :key="`${line.Line_Id}-${line.Line_Type}`"
-          class="p-4 border-b border-gray-50 active:bg-gray-50"
+          class="p-4 border-b border-gray-50 active:bg-gray-50 md:cursor-pointer md:rounded-2xl md:bg-white md:p-5 md:hover:shadow-md md:transition-shadow"
           @click="selectLine(line)"
         >
           <div class="flex items-center justify-between">
@@ -307,7 +314,7 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
         </div>
         <div
           v-if="searchResults.length === 0"
-          class="p-8 text-center text-gray-400"
+          class="p-8 text-center text-gray-400 md:col-span-2"
         >
           {{
             searchQuery.isLoading.value
@@ -320,7 +327,7 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
       </div>
 
       <!-- 收藏线路 -->
-      <div v-else class="p-4">
+      <div v-else class="p-4 md:p-6 md:bg-white md:rounded-2xl">
         <div class="text-sm font-medium text-gray-700 mb-3">收藏线路</div>
         <div
           v-if="favoriteLines.length === 0"
@@ -328,11 +335,14 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
         >
           暂无收藏，在线路详情页点击收藏
         </div>
-        <div v-else class="space-y-2">
+        <div
+          v-else
+          class="space-y-2 md:space-y-0 md:grid md:grid-cols-2 md:gap-3"
+        >
           <div
             v-for="line in favoriteLines"
             :key="`${line.lineId}-${line.lineType}`"
-            class="flex items-center justify-between p-3 bg-gray-50 rounded-xl active:bg-gray-100"
+            class="flex items-center justify-between p-3 bg-gray-50 rounded-xl active:bg-gray-100 md:cursor-pointer md:p-4 md:hover:bg-blue-50"
             @click="onOpenFavorite(line)"
           >
             <div>
@@ -367,3 +377,11 @@ async function onOpenFavorite(line: Parameters<typeof openFavorite>[0]) {
     </div>
   </div>
 </template>
+
+<style scoped>
+@media (min-width: 48rem) {
+  button {
+    cursor: pointer;
+  }
+}
+</style>
