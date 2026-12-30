@@ -230,18 +230,21 @@ export async function resolveRoute(
   stations: StationInfo[],
   signal: AbortSignal,
 ) {
-  const valid = stations.filter((s) => s.stationCode && s.Station_Name);
-  const middle = Math.floor(valid.length / 2);
-  const candidates = [...valid].sort(
-    (a, b) =>
-      Math.abs(a.Sort - valid[middle].Sort) -
-      Math.abs(b.Sort - valid[middle].Sort),
-  );
-  for (const station of candidates.slice(0, 3)) {
-    const lineInfo = await getStationLines(station, signal);
-    const matches = lineInfo?.filter((r) => matchesLine(line, r));
+  const candidates = stations
+    .filter((s) => s.stationCode && s.Station_Name)
+    .sort((a, b) => a.Sort - b.Sort);
+  for (const station of candidates) {
+    signal.throwIfAborted();
+    let lineInfo: StationLine[];
+    try {
+      lineInfo = await getStationLines(station, signal);
+    } catch (error) {
+      if (signal.aborted) throw error;
+      continue;
+    }
+    const matches = lineInfo.filter((r) => matchesLine(line, r));
     if (
-      matches?.length === 1 &&
+      matches.length === 1 &&
       matches[0].routeId &&
       [0, 1].includes(matches[0].direction)
     )

@@ -1479,8 +1479,14 @@ watch(
             />
           </svg>
         </button>
+        <span
+          v-if="currentLine?.Line_Type === LineType.CIRCLE"
+          class="px-3 py-1.5 bg-blue-50 text-blue-500 rounded-full text-sm font-medium"
+        >
+          环线
+        </span>
         <button
-          v-show="currentLine"
+          v-else-if="currentLine"
           class="px-3 py-1.5 bg-blue-50 text-blue-500 rounded-full text-sm font-medium active:bg-blue-100"
           :disabled="switchingDirection"
           @click="switchDirection"
@@ -1488,7 +1494,7 @@ watch(
           {{
             switchingDirection
               ? "换向中…"
-              : currentLine?.Line_Type === LineType.DOWN
+              : currentLine.Line_Type === LineType.DOWN
                 ? "上行"
                 : "下行"
           }}

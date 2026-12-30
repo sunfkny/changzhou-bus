@@ -2,7 +2,55 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { loadAMap } from "../src/utils/amap.ts";
 import { nearestStation } from "../src/utils/haversine.ts";
-import { getLineGPSList, getListByLine } from "../src/api/bus.ts";
+import { getLineGPSList, getListByLine, resolveRoute } from "../src/api/bus.ts";
+
+const line = {
+  Line_Name: "4路",
+  Start_Station_Name: "江南商场公交站",
+  End_Station_Name: "罗溪首末站",
+};
+const stations = [5, 2, 4, 1, 3].map((Sort) => ({
+  Sort,
+  stationCode: String(Sort),
+  Station_Name: String(Sort),
+}));
+
+test("按站序跳过空站、请求失败和反向线路，匹配后停止", async (t) => {
+  const route = {
+    routeName: line.Line_Name,
+    origin: line.Start_Station_Name,
+    terminal: line.End_Station_Name,
+    routeId: "3204000100000030",
+    direction: 1,
+  };
+  const calls = [];
+  const responses = {
+    1: [],
+    3: [{ ...route, origin: route.terminal, terminal: route.origin }],
+    4: [route],
+  };
+  t.mock.method(globalThis, "fetch", async (url) => {
+    const code = url.searchParams.get("stationCode");
+    calls.push(code);
+    if (code === "2") throw new Error("网络异常");
+    return Response.json({ code: 200, data: { lineInfo: responses[code] } });
+  });
+  const result = await resolveRoute(line, stations, new AbortController().signal);
+  assert.deepEqual(result, route);
+  assert.deepEqual(calls, ["1", "2", "3", "4"]);
+});
+
+test("取消实时线路查询后不再尝试下一站", async (t) => {
+  const controller = new AbortController();
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => {
+    controller.abort();
+    throw controller.signal.reason;
+  });
+  await assert.rejects(resolveRoute(line, stations, controller.signal), {
+    name: "AbortError",
+  });
+  assert.equal(fetchMock.mock.callCount(), 1);
+});
 
 const stops = [119.92, 119.95, 119.97].map((longitude) => ({
   LatLng: { longitude, latitude: 31.8 },
