@@ -1,5 +1,5 @@
 import type { StationInfo, BusInfo, LineStop } from "@/types/bus";
-import { haversineDistance } from "./haversine";
+import { haversineDistance } from "./haversine.ts";
 
 function getSegmentDistance(
   stationList: StationInfo[],
@@ -65,13 +65,13 @@ export function estimateArrivalTime(
   const next = ordered.findIndex((s) => s.Sort === bus.nextSort);
   const target = ordered.findIndex((s) => s.Sort === targetSort);
   if (next < 0 || target < next) return null;
-  // 始发站的到站时间不代表发车时间，无法据此预测后续站点。
-  if (next === 0 && target > next) return null;
+  // 始发站停场时的零秒到站时间无法确定发车时间。
+  if (next === 0 && target > next && bus.nextEta === 0) return null;
   let seconds = bus.nextEta;
   for (let i = next + 1; i <= target; i++) {
     const section = sections?.[ordered[i].Sort];
-    const eta = section?.preStationEta;
-    if (typeof eta === "number" && Number.isFinite(eta) && eta > 0) {
+    const eta = Number(section?.preStationEta);
+    if (Number.isFinite(eta) && eta > 0) {
       seconds += eta;
     } else {
       const distance = Number(section?.preStationDistance);
@@ -85,4 +85,21 @@ export function estimateArrivalTime(
     }
   }
   return Math.ceil(seconds / 60);
+}
+
+export function stationArrival(
+  bus: BusInfo,
+  stations: StationInfo[],
+  targetSort: number,
+  sections: Record<number, LineStop>,
+  officialMinutes: number | null,
+) {
+  if (bus.nextSort === null || bus.nextSort > targetSort) return null;
+  const time =
+    officialMinutes ?? estimateArrivalTime(bus, stations, targetSort, sections);
+  return {
+    time,
+    stops: targetSort - bus.nextSort + 1,
+    estimated: officialMinutes === null && bus.nextSort !== targetSort,
+  };
 }

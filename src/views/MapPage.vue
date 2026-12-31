@@ -44,7 +44,7 @@ import {
 } from "../utils/vehicleDirection";
 import { animate, currentView, moveView, type View } from "../utils/mapMotion";
 import {
-  estimateArrivalTime,
+  stationArrival,
   scheduledDuration,
   scheduledArrival,
 } from "../utils/estimateArrivalTime";
@@ -643,15 +643,6 @@ const selectedBusNextStationName = computed(
     stations.value.find((s) => s.Sort === selectedBusForInfo.value?.nextSort)
       ?.Station_Name ?? "-",
 );
-function remainingStops(bus: BusInfo) {
-  const target = selectedStation.value?.Sort;
-  return target && bus.nextSort !== null && target >= bus.nextSort
-    ? target - bus.nextSort + 1
-    : null;
-}
-const selectedBusRemainingStations = computed(() =>
-  selectedBusForInfo.value ? remainingStops(selectedBusForInfo.value) : null,
-);
 function officialEta(bus: BusInfo) {
   const segment = detail.value;
   const sort = selectedStation.value?.Sort;
@@ -677,19 +668,23 @@ function officialEta(bus: BusInfo) {
     ? Math.ceil(seconds / 60)
     : null;
 }
-const selectedBusArrivalTime = computed(() => {
-  if (!selectedBusForInfo.value || !selectedStation.value) return null;
-
-  return (
-    officialEta(selectedBusForInfo.value) ??
-    estimateArrivalTime(
-      selectedBusForInfo.value,
-      stations.value,
-      selectedStation.value.Sort,
-      sections.value,
-    )
-  );
-});
+function arrivalForSelectedStation(bus: BusInfo) {
+  const target = selectedStation.value;
+  return target
+    ? stationArrival(
+        bus,
+        stations.value,
+        target.Sort,
+        sections.value,
+        officialEta(bus),
+      )
+    : null;
+}
+const selectedBusArrival = computed(() =>
+  selectedBusForInfo.value
+    ? arrivalForSelectedStation(selectedBusForInfo.value)
+    : null,
+);
 const gpsTime = new Intl.DateTimeFormat("zh-CN", {
   timeZone: "Asia/Shanghai",
   hour12: false,
@@ -705,28 +700,12 @@ const currentDirection = computed(() => {
 const selectedStationBuses = computed(() => {
   if (!selectedStation.value) return [];
 
-  const results: Array<{ bus: BusInfo; time: number; estimated: boolean }> = [];
-
-  for (const bus of buses.value) {
-    const official = officialEta(bus);
-    const time =
-      official ??
-      estimateArrivalTime(
-        bus,
-        stations.value,
-        selectedStation.value.Sort,
-        sections.value,
-      );
-    if (time !== null) {
-      results.push({
-        bus,
-        time,
-        estimated:
-          official === null && bus.nextSort !== selectedStation.value.Sort,
-      });
-    }
-  }
-
+  const results = buses.value.flatMap((bus) => {
+    const arrival = arrivalForSelectedStation(bus);
+    return arrival?.time == null
+      ? []
+      : [{ bus, ...arrival, time: arrival.time }];
+  });
   return results.sort((a, b) => a.time - b.time);
 });
 
@@ -1676,14 +1655,12 @@ watch(
                 selectedStation.Station_Name
               }}</span>
               <span class="text-right">{{
-                selectedBusRemainingStations === null
-                  ? "—"
-                  : selectedBusRemainingStations + " 站"
+                selectedBusArrival ? selectedBusArrival.stops + " 站" : "—"
               }}</span>
               <span class="text-right font-semibold text-orange-600">{{
-                selectedBusArrivalTime === null
+                selectedBusArrival?.time == null
                   ? "—"
-                  : "约 " + selectedBusArrivalTime + " 分钟"
+                  : "约 " + selectedBusArrival.time + " 分钟"
               }}</span>
             </template>
             <span v-else class="col-span-4 text-xs text-gray-500"
@@ -1711,9 +1688,7 @@ watch(
               <span
                 class="mt-1 flex flex-wrap items-center justify-between gap-x-1 whitespace-nowrap @max-[6rem]:flex-col @max-[6rem]:items-start"
               >
-                <span class="text-xs text-gray-500"
-                  >{{ remainingStops(item.bus) }}站</span
-                >
+                <span class="text-xs text-gray-500">{{ item.stops }}站</span>
                 <span class="font-bold text-orange-500 sm:text-base"
                   >{{ item.estimated ? "约" : "" }}{{ item.time }}分钟</span
                 >
