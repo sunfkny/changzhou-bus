@@ -1654,14 +1654,29 @@ watch(
               <span class="truncate font-medium">{{
                 selectedStation.Station_Name
               }}</span>
-              <span class="text-right">{{
-                selectedBusArrival ? selectedBusArrival.stops + " 站" : "—"
-              }}</span>
-              <span class="text-right font-semibold text-orange-600">{{
-                selectedBusArrival?.time == null
-                  ? "—"
-                  : "约 " + selectedBusArrival.time + " 分钟"
-              }}</span>
+              <button
+                v-if="
+                  selectedBusForInfo.nextSort !== null &&
+                  selectedBusForInfo.nextSort > selectedStation.Sort
+                "
+                class="col-span-2 text-right text-sm text-blue-600"
+                @click="
+                  stationFilter = '';
+                  showStationList = true;
+                "
+              >
+                已过站 重新选站
+              </button>
+              <template v-else>
+                <span class="text-right">{{
+                  selectedBusArrival ? selectedBusArrival.stops + " 站" : "—"
+                }}</span>
+                <span class="text-right font-semibold text-orange-600">{{
+                  selectedBusArrival?.time == null
+                    ? "—"
+                    : "约 " + selectedBusArrival.time + " 分钟"
+                }}</span>
+              </template>
             </template>
             <span v-else class="col-span-4 text-xs text-gray-500"
               >选择站点后可查看这辆车的预计到站时间</span
