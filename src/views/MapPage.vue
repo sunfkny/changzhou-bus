@@ -334,10 +334,7 @@ function trackingOrigin() {
   return (
     trackedBus.value?.origin ?? {
       path: route.path,
-      query: {
-        ...queryWithoutBus(),
-        station: selectedStation.value?.Station_Id ?? route.query.station,
-      },
+      query: queryWithoutBus(),
     }
   );
 }
@@ -376,8 +373,14 @@ const userPosition = computed(() => {
     return null;
   return wgs84ToGcj02(longitude, latitude);
 });
+const pinnedStationId = computed(() => route.query.station);
+function unpinStation() {
+  const query = { ...route.query };
+  delete query.station;
+  router.replace({ query });
+}
 const selectedStation = computed(() => {
-  const id = route.query.station;
+  const id = pinnedStationId.value;
   if (id)
     return stations.value.find((s) => String(s.Station_Id) === id) ?? null;
   return nearestStation(stations.value, userPosition.value);
@@ -1374,7 +1377,10 @@ async function switchDirection() {
     showSchedule.value = false;
     await router.replace({
       name: "map",
-      query: matches.length === 1 ? { station: matches[0].Station_Id } : {},
+      query:
+        pinnedStationId.value && matches.length === 1
+          ? { station: matches[0].Station_Id }
+          : {},
       params: { lineId: id, lineType: type },
     });
   } catch {
@@ -1582,6 +1588,28 @@ watch(
                   : "暂无站点")
             }}
           </h2>
+          <button
+            v-if="pinnedStationId"
+            type="button"
+            aria-label="取消固定站点，恢复自动选站"
+            title="取消固定站点，恢复自动选站"
+            class="-mx-2 grid size-10 shrink-0 place-items-center rounded-full text-blue-600 hover:bg-blue-50 active:bg-blue-100 focus-visible:ring-2 focus-visible:ring-blue-500"
+            @click="unpinStation"
+          >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 24 24"
+              class="size-5 rotate-45"
+              fill="currentColor"
+              stroke="currentColor"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M7 3h10v2l-2 1v5l3.5 3v1H5.5v-1L9 11V6L7 5Z" />
+              <path d="M12 15v7" />
+            </svg>
+          </button>
           <span v-if="stations.length" class="shrink-0 text-xs text-gray-500">
             {{
               selectedStation
